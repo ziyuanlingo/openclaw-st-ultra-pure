@@ -6,7 +6,7 @@
 
 [![Version](https://img.shields.io/badge/Version-v1.0.8-ec6aa0.svg)](https://github.com/ziyuanlingo/openclaw-st-ultra-pure/releases/tag/v1.0.8)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
-[![OpenClaw](https://img.shields.io/badge/OpenClaw-2026.12%2B-00b894.svg)](https://docs.openclaw.ai/providers/google-ai-ultra-plan)
+[![OpenClaw](https://img.shields.io/badge/OpenClaw-2026.12.1-00b894.svg)](https://docs.openclaw.ai/providers/google-ai-ultra-plan)
 [![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero-brightgreen.svg)](./plugins/st-ultra-pure/index.mjs)
 
 ---
@@ -19,26 +19,26 @@ OpenClaw は **Google AI Ultra** サブスクリプションアカウントで�
 
 1. **約 14,000〜16,000 トークンの巨大な内蔵プロンプト肥大化**：最初の一言を送る前から、数十個のビルトインツール定義（10,000+ トークン）と約 7,600 文字の固定システムベース（`You are a personal assistant...`、`Execution Bias`、`Care`、`Workspace`、`Runtime`、`### Message Context`、`Model:`）が強制注入されます。また、旧設定の `systemPromptOverride` は廃止されており、`openclaw doctor` でエラーとなります。
 2. **隠しメタツール `toolSearch` の混入（約 2,500+ 文字）**：`tools.deny: ["*"]` を設定しても、OpenClaw `2026.12+` では `toolSearch` と `codeMode` を明示的に無効化しない限り、`dispatch_action`・`tool_describe`・`tool_search` の3つのツールが自動的に送信されてしまいます。
-3. **`contents[0]` に挿入される隠しタイムスタンプブロック `⟦openclaw:ctx⟧`**：毎ターンのユーザーメッセージ直前に、現在の日時を含む `Conversation info: ⟦openclaw:ctx⟧` という隠し JSON `user` メッセージが自動挿入されるため、トークンを浪費するだけでなく、ファンタジーや時代劇カードの没入感（時代設定）を壊してしまいます。
-4. **マルチターン履歴の単一テキスト圧縮**：SillyTavern が送信した複数ターンの `[user, assistant, ...]` 履歴が、ネイティブな Gemini マルチターン配列ではなく 1つの文字列（`[Chat messages since your last reply - for context]`）に平坦化されてしまいます。
+3. **隠しタイムスタンプ `⟦openclaw:ctx⟧` と末尾 `input[1]` / `contents[1]` ランタイム日時封筒**：毎ターンのメッセージに現在日時を含む `Conversation info: ⟦openclaw:ctx⟧` JSON ブロックや末尾の `input[1]` / `contents[1]` `OpenClaw runtime context:`（`## Temporal Context` / `Current date`）ステップが自動挿入されるため、トークンを浪費してファンタジーや時代劇カードの没入感を壊すだけでなく、先に除去しないとマルチターン展開の妨げになります。
+4. **マルチターン履歴の単一テキスト圧縮**：SillyTavern が送信した複数ターンの `[user, assistant, ...]` 履歴が、ネイティブな Google Interactions `input` ステップや Gemini `contents` マルチターン配列ではなく 1つの文字列（`[Chat messages since your last reply - for context]`）に平坦化されてしまいます。
 
-**`openclaw-st-ultra-pure`** は、OpenClaw 公式サポートのプラグインフックを用いてこれら 4つの問題を完全に解決し（`openclaw config validate`・`openclaw doctor` 完全適合）、Windows / macOS / Linux 対応の**日・英・中 3言語ワンクリックポータブル構築ウィザード**を提供します。
+**`openclaw-st-ultra-pure`** は、OpenClaw 公式サポートの `before_model_request` プラグインフックと明示的ツールグループ除外ポリシーを用いてこれら 4つの問題を完全に解決し（`openclaw config validate`・`openclaw doctor` 完全適合）、Windows / macOS / Linux 対応の**日・英・中 3言語ワンクリックポータブル構築ウィザード**を提供します。
 
 ---
 
 ## `st-ultra-pure` の仕組み（完全 0 バイトのベース透過）
 
-1. **第1段階（明示的 `group:*` 内蔵ツール除外 ＋ `toolSearch: false` ・SillyTavern 側ツール呼び出し／切断対策に100%対応）**：クライアント側のツールまでブロックしてしまうワイルドカード `"*"` や `toolsAllow: []` を避け、OpenClaw の全12内蔵ツールグループのみを精密に無効化します。通常の会話では上流へのツール送信は **完全ゼロ（`hasTools: false`）** となり、**SillyTavern 側で「ツール呼び出しによる切断対策（Function Calling プリセット）」や拡張機能の `tools` / `tool_choice` を使用した場合は 100% そのまま Gemini へ透過され、`tool_calls` として正常に返却されます！**
-2. **第2段階（`before_model_request` 最終リクエスト書き換え）**：Google AI Ultra サブスクリプション標準の **Google Interactions API**（`/v1beta/interactions:createPerUserQuota`：`input` + `system_instruction`）および `google-generative-ai` / Vertex（`contents` + `systemInstruction`）の両トランスポートに完全対応し、送信直前のペイロードを精密にクレンジングします：
-   - **ベースプロンプト 0 バイト残留**：`<!-- openclaw:attempt:STABLE/DYNAMIC -->` キャッシュ境界コメントと OpenClaw 固有の 7,000+ 文字を **100% 除去**し、`## Conversation Context` 内の SillyTavern 自身のプロンプトのみを抽出します（`system` 未送信時は `system_instruction` 自体を削除し、完全な 0 バイト透過を実現）。
-   - **隠し日時ブロック `OpenClaw runtime context` ＆ `⟦openclaw:ctx⟧` の完全除去**：末尾に自動追加される `OpenClaw runtime context: ... End OpenClaw runtime context.` 日時ステップや `⟦openclaw:ctx⟧` JSON、タイムスタンプ接頭辞をすべて削除します。
-   - **ネイティブ・マルチターン履歴の復元**：平坦化された `User: / Assistant:` 文字列を、Interactions API ネイティブの `{ type: "user_input" | "model_output", content }`（または Gemini `contents`）交互配列へ再展開します（`assistant` の挨拶から始まるキャラカードにも自動対応）。
+1. **第1段階（明示的 `group:*` ＆バンドルツール除外 ＋ `toolSearch: false` ・SillyTavern 側ツール呼び出し／切断対策に100%対応）**：クライアント側のツールまでブロックしてしまうワイルドカード `"*"` や `toolsAllow: []` を避け、OpenClaw の全13内蔵 `group:*` ツールグループ・バンドル MCP/LSP ツール（`bundle-mcp`・`bundle-lsp`）・メタ検索ツール（`toolSearch`・`codeMode`・`swarm`・`updatePlan`）のみを精密に無効化します。通常の会話では上流へのツール送信は **完全ゼロ（`hasTools: false`）** となり、**SillyTavern 側で「ツール呼び出しによる切断対策（Function Calling プリセット）」や拡張機能の `tools` / `tool_choice` を使用した場合は 100% そのまま Gemini へ透過され、`tool_calls` として正常に返却されます！**
+2. **第2段階（`before_model_request` マルチトランスポート最終書き換え）**：Google AI Ultra サブスクリプション標準の **Google Interactions API**（`/v1beta/interactions`：`input` + `system_instruction`）、**`google-generative-ai` / `google-vertex`**（`contents` + `systemInstruction` / `config.systemInstruction`）、**`openai-compatible` / `anthropic-messages`**（`messages` + `system`）、および **`openai-responses`**（`input` + `instructions`）へ送信される直前のペイロードを精密にクレンジングします：
+   - **ベースプロンプト 0 バイト残留**：`<!-- openclaw:attempt:STABLE/DYNAMIC/PERMISSION -->` やキャッシュ／再配置境界マーカーを除去し、最初に出現する `## Conversation Context` / `## Subagent Context` から SillyTavern 自身の `system` / `developer` プロンプトのみを抽出します（`system` 未送信時はフィールド自体を削除し、完全な 0 バイト透過を実現）。
+   - **`O(n)` 線形スキャンによる全ランタイム封筒＆`⟦openclaw:ctx⟧` の完全除去**：`OpenClaw runtime context:` や `<<<BEGIN_OPENCLAW_INTERNAL_CONTEXT>>>`・`<active_memory_plugin>` 封筒、区切りなし `RUNTIME_CONTEXT_PROMPT_HEADERS` / `Temporal Context` / `Conversation data` / `Heartbeat outcome` キャリア、Google 3分割ランタイムラッパー、`⟦openclaw:ctx⟧` JSON/コンテキストブロック、配信ヒント、曜日付き外枠タイムスタンプをすべて削除します（本文中の `[2077-10-23 09:42]` のような RP 用ステータス時刻はそのまま保持）。
+   - **3フェーズ・マルチターン復元、空白テキストブロック完全排除＆ゼロコピーメディア保持**：末尾の `input[1]` / `contents[1]` ランタイムキャリアを先に除去した上で、平坦化された `User: / Assistant:` 文字列を `{ type: "user_input" | "model_output", content }` ステップまたは Gemini `{ role: "user" | "model", parts }` 交互配列へ再展開します（Google Interactions の HTTP `400` 原因となる空白 `{ type: "text" }` を完全排除し、`assistant` の挨拶開始（`[Start]`）や末尾 `model` ガード（`[Continue]`）、`[テキスト, 画像, テキスト]` の順序、画像・動画スロット `videoSlots` の `===` オブジェクト参照をディープコピーなしで保持）。
 
 ---
 
 ## クイックスタート（方法 A：ワンクリックポータブル導入 — 推奨）
 
-Node.js が未インストール、または非対応バージョンでも心配ありません！システムに互換 Node.js（`>=24.16.0 <25 || >=26.1.0`）が見つからない場合、ブートストラップが自動的にポータブル版 `Node v24.23.0` を SHA-256 検証付きで `./runtime/node` にダウンロードし、PC のグローバル環境を一切汚さずに構築します。
+Node.js が未インストール、または非対応バージョンでも心配ありません！OpenClaw `2026.12.1` は Node.js `>=24.16.0 <25 || >=26.1.0` を必要とします（Node `25.x` および `26.0.x` は `nodejs/node#61954` の `node:sqlite` 不具合により上流で除外されています）。互換 Node.js が見つからない場合、ブートストラップが自動的にポータブル版 `Node v24.23.0` を SHA-256 検証付きで `./runtime/node` にダウンロードし、PC のグローバル環境を一切汚さずに構築します。
 
 ### ステップ 1：セットアップウィザードの実行
 
@@ -48,7 +48,7 @@ Node.js が未インストール、または非対応バージョンでも心配
   chmod +x setup.sh && ./setup.sh
   ```
 
-ウィザードは **日本語 / English / 简体中文** に対応しており、ポータブル Node.js 取得時の公式 `SHASUMS256.txt` SHA-256 検証、ローカルプロキシ（不要な場合は `none` で直接接続）の自動検出、`./app` への検証済み固定バージョン `openclaw@2026.12.1` インストール（最新開発版を追う場合は `--latest`）、ランダムなローカル API キー（`st-oc-...`）を含む `./state/openclaw.json`（POSIX 権限 `0600` 保護・クラウド同期や公開リポジトリには含めないでください）および 4つの起動スクリプトの生成を自動で行います。
+ウィザードは **日本語 / English / 简体中文** に対応しており、ポータブル Node.js 取得時の公式 `SHASUMS256.txt` SHA-256 検証、ローカル HTTP/HTTPS プロキシの自動検出（`7890`・`10808`、`host:port`、裸の IPv6 `[::1]:7890`、`user:pass@host:port`、または環境変数のプロキシ設定もクリーンアップして直接接続する `none`）、`./app` への検証済み固定バージョン `openclaw@2026.12.1` インストール（`-y` / `--yes`・`--lang`・`--port`・`--proxy`・`--token`・`--target-dir`・`--skip-install`・`--latest` の `--flag=val` / `--flag val` 指定に対応）、ランダムなローカル API キー（`st-oc-...`）を含む `./state/openclaw.json`（POSIX 権限 `0600` 保護・クラウド同期や公開リポジトリには含めないでください）および 4つの純 ASCII 起動スクリプトの生成を自動で行います。
 
 ### ステップ 2：Google AI Ultra アカウントでログイン
 
@@ -102,23 +102,34 @@ Google AI Ultra には **4つの独立した日次クォータプール**（毎�
 2. [`examples/openclaw.st-snippet.json`](./examples/openclaw.st-snippet.json) の設定を既存の `openclaw.json` にマージします（`plugins.load.paths` を実際の絶対パスに変更してください）。
 3. `openclaw config validate` で検証後、Gateway を再起動すれば適用完了です。
 
+### プラグイン設定オプション（`plugins.entries.st-ultra-pure.config`）
+
+| オプション | 型 | 既定値 | 説明 |
+| :--- | :--- | :--- | :--- |
+| `enabled` | `boolean` | `true` | SillyTavern リクエストのゼロベース透過処理を有効化します。 |
+| `interceptAllOpenAiRequests` | `boolean` | `true`（方法 B スニペットでは `false`） | `st-*` エージェントに加え、すべての `/v1/chat/completions` リクエストを対象にします。 |
+| `unfoldMultiTurnHistory` | `boolean` | `true` | 平坦化された履歴文字列をネイティブのマルチターン配列へ再展開します。 |
+| `firstTurnPlaceholder` | `string` | `"[Start]"` | `assistant` の挨拶から始まるカードで先頭に自動挿入される `user` メッセージ。 |
+| `customSystemPrompt` | `string` | `""` | SillyTavern 側で `system` 未送信時に適用する任意のプレフィックス／フォールバック。 |
+| `debugDumpLastPayload` | `boolean` | `false` | 直近のリクエスト統計メタデータを `OPENCLAW_STATE_DIR/st-last-payload-summary.json` に出力します。 |
+
 ---
 
 ## 複雑なプリセット利用時の互換性と注意事項
 
 複雑な SillyTavern プリセット・ワールドインフォ（世界書）・ツール呼び出し（切断対策など）と併用する際は、以下の 4 つの仕様・境界条件にご留意ください：
 
-1. **`## Runtime` / `### Message Context` 末尾除去とキャラカード消失防止（Fail-Safe `v1.0.4+`）**：
-   - `extractPureTavernSystemPrompt` は単なる見出し文字列ではなく OpenClaw 固有の機械署名（`Reasoning=...` / `Runtime: agent=...` / `openclaw.inbound_meta`）の最終一致箇所のみを切り落とすため、ワールドインフォやプリセット内に通常の `## Runtime` 見出しがあっても誤切断されません。さらに `v1.0.4+` では、万が一将来の OpenClaw アップデートで `## Conversation Context` 見出し名が変更された場合でも、既知の内蔵ベースのみを剥がして**残りのキャラカード・世界書テキストを 100% 保護する Fail-Safe 機構**を備えています。
-2. **過去ログ内の行頭 `User: ` / `Assistant: ` 分割と `firstTurnPlaceholder` 設定（`v1.0.4+`）**：
-   - `parsePackedHistoryTurns` は過去履歴セクション内の行頭 `User: `・`Assistant: `・`Tool: `（**コロンの直後に半角スペースがある行のみ**）を検出してマルチターン配列へ復元します。そのため、YAML ステータス欄の `User:`（スペースなし）や末尾の最新ターン `[Current message - respond to this]` が誤分割されることはありません。
-   - **過去ターンの本文行頭** が英語の `User: `（スペース付き）で始まる場合のみ新ターンとして分割されます（無効化したい場合は `"unfoldMultiTurnHistory": false`）。また、`assistant` の挨拶から始まるカードで先頭に自動挿入されるプレースホルダーは `"firstTurnPlaceholder"`（既定値 `"[Start]"`）で自由に変更可能です。
+1. **最短マーカー抽出・`## Runtime` 線形署名除去とキャラカード消失防止（Fail-Safe `v1.0.8`）**：
+   - `extractPureTavernSystemPrompt` は常に**最も手前に出現する**ホスト境界見出し（`## Conversation Context` vs `## Subagent Context`）を選択するため、カード内部に同名の見出しが含まれていても先頭テキストが欠損しません。また、末尾の `## Runtime` / `### Message Context` は `O(n)` 線形逆方向スキャンで機械署名（`Reasoning=...` / `Runtime: name=...` / `openclaw.inbound_meta`）のみを除去するため、長大な世界書内の `## Runtime` 見出しも誤切断や ReDoS 遅延なしで保護されます。万が一将来のアップデートで見出し名が変更された場合も Fail-Safe 機構がカード本文を 100% 保持します。
+2. **過去ログ内の行頭 `User: ` / `Assistant: ` 分割・`firstTurnPlaceholder`・Gemini 4 末尾ガード（`v1.0.8`）**：
+   - `parsePackedHistoryTurns` は過去履歴セクション内の行頭 `User: `・`Assistant: `・`Tool:<id>: `（複合 `call_id|fc_id` を含む、**コロン直後に半角スペースがある行のみ**）を検出して復元します。YAML ステータス欄の `User:`（スペースなし）や末尾の最新ターン `[Current message - respond to this]` が誤分割されることはありません。
+   - **過去ターンの本文行頭** が英語の `User: `（スペース付き）で始まる場合のみ新ターンとして分割されます（無効化は `"unfoldMultiTurnHistory": false`）。`assistant` の挨拶開始時は `"firstTurnPlaceholder"`（既定値 `"[Start]"`）を先頭に付与し、末尾が `assistant` ターンまたは空の `User: ` ガードで終わる場合は非空白の `"[Continue]"` を自動補完して Gemini 4 の `HTTP 400 INVALID_ARGUMENT` エラーを防止します。
 3. **ツール呼び出しプリセットの単一ターン透過と過去 `Tool:` 履歴の扱い**：
-   - SillyTavern 側で「ツール呼び出しによる切断対策」やステータス欄・思考補助ツールを有効にした場合、現在ターンの `origPayload.tools` と `toolConfig` は 100% そのまま透過され、ネイティブのストリーミング `tool_calls` が返却されます。
+   - SillyTavern 側で「ツール呼び出しによる切断対策」やステータス欄・思考補助ツールを有効にした場合、現在ターンの `origPayload.tools` と `generation_config.tool_choice` / `toolConfig`（および `thought`・`function_call`・`function_result` ステップ）は 100% そのまま透過され、ネイティブのストリーミング `tool_calls` が返却されます。
    - 一方、過去ターンの古い `Tool:` メッセージは `[Tool:...]` プレフィックス付きの `user` テキストブロックへ変換され、Gemini 4 の厳格な関数呼び出し／`thoughtSignature` ペアリング検証による HTTP `400` エラーを自動的に回避します。
 4. **`interceptAllOpenAiRequests` の適用範囲と `@D 0` 注入ロールのコツ**：
    - **方法 A（専用ポータブルキット）** では `interceptAllOpenAiRequests` が既定で `true`、**方法 B（既存 OpenClaw 共用環境）** の [`examples/openclaw.st-snippet.json`](./examples/openclaw.st-snippet.json) では `st-*` のみを対象とするよう `false` に設定されています。
-   - *`@D 0` と疑似 Prefill の補足*：OpenClaw の `/v1/chat/completions` 入口はすべての `system` / `developer` メッセージを最上部の `systemInstruction` に集約し、最後の `user`（または `tool`）メッセージを末尾アンカーとします。末尾の近接効果（Recency Bias）を効かせたい `@D 0` 指示は SillyTavern 側の注入ロールを **`User`** に設定し、末尾で `assistant` 疑似 Prefill を使う場合は直後に極小の `user` エントリを置いてください。
+   - *`@D 0` と疑似 Prefill の補足*：OpenClaw の `/v1/chat/completions` 入口はすべての `system` / `developer` メッセージを最上部の `system_instruction` / `systemInstruction` に集約し、最後の `user`（または `tool`）メッセージを末尾アンカーとします。末尾の近接効果（Recency Bias）を効かせたい `@D 0` 指示は SillyTavern 側の注入ロールを **`User`** に設定し、末尾で `assistant` 疑似 Prefill を使う場合は直後に極小の `user` エントリを置いてください。
 
 ---
 

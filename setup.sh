@@ -6,48 +6,88 @@ PORTABLE_NODE_DIR="$REPO_ROOT/runtime/node"
 PORTABLE_NODE_BIN="$PORTABLE_NODE_DIR/bin/node"
 TARGET_NODE_VER="v24.23.0"
 
-# Exact OpenClaw 2026.12+ engine requirement: >=24.16.0 <25 || >=26.1.0 (excludes v25.x, v26.0.x, and pre-releases)
+# Exact OpenClaw 2026.12.1 engine requirement: >=24.16.0 <25 || >=26.1.0 (excludes v25.x, v26.0.x, and <=26 pre-releases)
 is_node_compatible() {
   local bin="$1"
   if [[ ! -x "$bin" ]]; then return 1; fi
   local ver
   ver="$("$bin" -v 2>/dev/null || true)"
-  if [[ "$ver" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
-    local maj="${BASH_REMATCH[1]}"
-    local min="${BASH_REMATCH[2]}"
-    if (( (maj == 24 && min >= 16) || (maj == 26 && min >= 1) || maj > 26 )); then
+  if [[ "$ver" =~ ^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-([0-9A-Za-z.-]+))?(\+[0-9A-Za-z.-]+)?$ ]]; then
+    local maj=$((10#${BASH_REMATCH[1]}))
+    local min=$((10#${BASH_REMATCH[2]}))
+    local pre="${BASH_REMATCH[5]:-}"
+    if [[ -n "$pre" && "$maj" -le 26 ]]; then
+      return 1
+    fi
+    if (( (maj == 24 && min >= 16) || (maj == 26 && min >= 1) || maj >= 27 )); then
       return 0
     fi
   fi
   return 1
 }
 
+HAS_CLI_PROXY=0
 CLI_PROXY=""
-ARGS=("$@")
-for (( i=0; i<${#ARGS[@]}; i++ )); do
-  case "${ARGS[$i]}" in
-    --proxy=*) CLI_PROXY="${ARGS[$i]#--proxy=}" ;;
-    --proxy)
-      if (( i + 1 < ${#ARGS[@]} )); then
-        CLI_PROXY="${ARGS[$((i+1))]}"
+if (( $# > 0 )); then
+  ARGS_SNAPSHOT=("$@")
+  i=0
+  while (( i < ${#ARGS_SNAPSHOT[@]} )); do
+    arg="${ARGS_SNAPSHOT[$i]}"
+    if [[ "$arg" == "--" ]]; then
+      break
+    elif [[ "$arg" == --proxy=* ]]; then
+      HAS_CLI_PROXY=1
+      CLI_PROXY="${arg#--proxy=}"
+    elif [[ "$arg" == "--proxy" ]]; then
+      if (( i + 1 >= ${#ARGS_SNAPSHOT[@]} )); then
+        echo "[Bootstrap] ERROR: Missing value for CLI option --proxy." >&2
+        exit 1
       fi
-      ;;
-  esac
-done
+      HAS_CLI_PROXY=1
+      i=$((i + 1))
+      CLI_PROXY="${ARGS_SNAPSHOT[$i]}"
+    fi
+    i=$((i + 1))
+  done
+fi
 
 CURL_PROXY_ARGS=()
-if [[ -n "$CLI_PROXY" ]]; then
-  case "$CLI_PROXY" in
-    [Nn][Oo][Nn][Ee]|[Dd][Ii][Rr][Ee][Cc][Tt])
+normalize_curl_proxy() {
+  local raw="$1"
+  raw="${raw#"${raw%%[![:space:]]*}"}"
+  raw="${raw%"${raw##*[![:space:]]}"}"
+  local lower
+  lower="$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]')"
+  if [[ -z "$lower" || "$lower" == "none" || "$lower" == "direct" || "$lower" == "off" || "$lower" == "false" ]]; then
+    printf ''
+    return 0
+  fi
+  if [[ ! "$raw" =~ ^[a-zA-Z][a-zA-Z0-9+.-]*:// ]]; then
+    raw="http://$raw"
+  fi
+  printf '%s' "$raw"
+}
+
+if (( HAS_CLI_PROXY == 1 )); then
+  NORM_PROXY="$(normalize_curl_proxy "$CLI_PROXY")"
+  if [[ -z "$NORM_PROXY" ]]; then
+    CURL_PROXY_ARGS=(--noproxy "*")
+  elif [[ "$NORM_PROXY" =~ ^[Hh][Tt][Tt][Pp][Ss]?:// ]]; then
+    CURL_PROXY_ARGS=(--proxy "$NORM_PROXY")
+  else
+    echo "[Bootstrap] ERROR: Unsupported proxy scheme in '${CLI_PROXY}'. OpenClaw requires http://, https://, or 'none'." >&2
+    exit 1
+  fi
+else
+  ENV_PROXY="${HTTPS_PROXY:-${https_proxy:-${HTTP_PROXY:-${http_proxy:-}}}}"
+  if [[ -n "$ENV_PROXY" ]]; then
+    NORM_PROXY="$(normalize_curl_proxy "$ENV_PROXY")"
+    if [[ -z "$NORM_PROXY" ]]; then
       CURL_PROXY_ARGS=(--noproxy "*")
-      ;;
-    *)
-      if [[ ! "$CLI_PROXY" =~ ^[A-Za-z0-9]+:// ]]; then
-        CLI_PROXY="http://$CLI_PROXY"
-      fi
-      CURL_PROXY_ARGS=(--proxy "$CLI_PROXY")
-      ;;
-  esac
+    elif [[ "$NORM_PROXY" =~ ^[Hh][Tt][Tt][Pp][Ss]?:// ]]; then
+      CURL_PROXY_ARGS=(--proxy "$NORM_PROXY")
+    fi
+  fi
 fi
 
 SELECTED_NODE=""
@@ -78,10 +118,10 @@ if [[ -z "$SELECTED_NODE" ]]; then
   mkdir -p "$REPO_ROOT/runtime"
   echo "[Bootstrap] OpenClaw requires Node.js >=24.16.0 <25 || >=26.1.0."
   echo "[Bootstrap] Downloading portable Node.js ${TARGET_NODE_VER} (${OS_TAG}-${ARCH_TAG}) into ./runtime/node ..."
-  curl -fL --retry 3 "${CURL_PROXY_ARGS[@]}" -o "$ARCHIVE_PATH" "$DOWNLOAD_URL"
+  curl -fL --retry 3 ${CURL_PROXY_ARGS[@]+"${CURL_PROXY_ARGS[@]}"} -o "$ARCHIVE_PATH" "$DOWNLOAD_URL"
 
   echo "[Bootstrap] Verifying official Node.js SHA-256 checksum ..."
-  EXPECTED_SHA="$(curl -fsSL --retry 3 "${CURL_PROXY_ARGS[@]}" "$SHASUMS_URL" | awk -v f="$ARCHIVE_NAME" '$2 == f || $2 == ("*" f) { print tolower($1); exit }')"
+  EXPECTED_SHA="$(curl -fsSL --retry 3 ${CURL_PROXY_ARGS[@]+"${CURL_PROXY_ARGS[@]}"} "$SHASUMS_URL" | awk -v f="$ARCHIVE_NAME" '$2 == f || $2 == ("*" f) { print tolower($1); exit }')"
   if [[ -z "$EXPECTED_SHA" ]]; then
     rm -f "$ARCHIVE_PATH"
     echo "[Bootstrap] ERROR: Could not locate official SHA-256 entry for ${ARCHIVE_NAME} in ${SHASUMS_URL}." >&2
@@ -113,4 +153,4 @@ if [[ -z "$SELECTED_NODE" ]]; then
 fi
 
 export PATH="$(dirname "$SELECTED_NODE"):$PATH"
-exec "$SELECTED_NODE" "$REPO_ROOT/scripts/setup.mjs" "$@"
+exec "$SELECTED_NODE" "$REPO_ROOT/scripts/setup.mjs" ${1+"$@"}
