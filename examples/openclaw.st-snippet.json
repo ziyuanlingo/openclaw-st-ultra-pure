@@ -24,6 +24,12 @@
   "browser": {
     "enabled": false
   },
+  "telemetry": {
+    "enabled": false
+  },
+  "update": {
+    "checkOnStart": false
+  },
   "memory": {
     "citations": "off",
     "search": {
@@ -100,6 +106,7 @@
     "entries": {
       "main": {
         "name": "OpenClaw Control UI Main",
+        "workspace": "~/.openclaw/workspace",
         "model": "google/gemini-4-carbon",
         "thinkingDefault": "medium"
       },

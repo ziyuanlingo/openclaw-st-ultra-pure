@@ -1,7 +1,4 @@
-param(
-  [Parameter(ValueFromRemainingArguments = $true)]
-  [string[]]$ForwardArgs
-)
+$ForwardArgs = @($args)
 
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -11,14 +8,18 @@ $PortableNodeDir = Join-Path $RepoRoot 'runtime\node'
 $PortableNodeExe = Join-Path $PortableNodeDir 'node.exe'
 $TargetNodeVersion = 'v24.23.0'
 
-# Exact OpenClaw 2026.12+ engine requirement: >=24.16.0 <25 || >=26.1.0 (excludes v25.x, v26.0.x, and pre-releases)
+# Exact OpenClaw 2026.12.1 engine requirement: >=24.16.0 <25 || >=26.1.0 (excludes v25.x, v26.0.x, and <=26 pre-releases)
 function Test-NodeCompatible([string]$ExePath) {
   try {
     $ver = (& $ExePath -v 2>$null).Trim()
-    if ($ver -match '^v(\d+)\.(\d+)\.(\d+)$') {
+    if ($ver -match '^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$') {
       $maj = [int]$Matches[1]
       $min = [int]$Matches[2]
-      if (($maj -eq 24 -and $min -ge 16) -or ($maj -eq 26 -and $min -ge 1) -or ($maj -gt 26)) {
+      $pre = $Matches[4]
+      if ($pre -and $maj -le 26) {
+        return $false
+      }
+      if (($maj -eq 24 -and $min -ge 16) -or ($maj -eq 26 -and $min -ge 1) -or ($maj -ge 27)) {
         return $true
       }
     }
@@ -26,25 +27,59 @@ function Test-NodeCompatible([string]$ExePath) {
   return $false
 }
 
-function Resolve-BootstrapProxy([string[]]$CliArgs) {
-  $cliProxy = $null
-  for ($i = 0; $i -lt $CliArgs.Count; $i++) {
-    $a = $CliArgs[$i]
-    if ($a -like '--proxy=*') {
-      $cliProxy = $a.Substring(8).Trim()
-    } elseif ($a -eq '--proxy' -and ($i + 1) -lt $CliArgs.Count) {
-      $cliProxy = $CliArgs[$i + 1].Trim()
-      $i++
+function Resolve-BootstrapCurlProxyArgs([string[]]$CliArgs) {
+  $hasCliProxy = $false
+  $rawProxy = ''
+  if ($CliArgs -and $CliArgs.Count -gt 0) {
+    for ($i = 0; $i -lt $CliArgs.Count; $i++) {
+      $a = $CliArgs[$i]
+      if ($a -eq '--') { break }
+      if ($a -like '--proxy=*') {
+        $hasCliProxy = $true
+        $rawProxy = $a.Substring(8).Trim()
+      } elseif ($a -eq '--proxy') {
+        if (($i + 1) -ge $CliArgs.Count) {
+          throw 'Missing value for CLI option --proxy'
+        }
+        $hasCliProxy = $true
+        $i++
+        $rawProxy = $CliArgs[$i].Trim()
+      }
     }
   }
-  if ($null -ne $cliProxy) {
-    if ($cliProxy -ieq 'none' -or $cliProxy -ieq 'direct' -or $cliProxy -eq '') { return 'none' }
-    if ($cliProxy -notmatch '^[a-zA-Z0-9]+://') { return "http://$cliProxy" }
-    return $cliProxy
+
+  if ($hasCliProxy) {
+    if (-not $rawProxy -or $rawProxy -match '^(?i)(none|direct|off|false)$') {
+      return @('--noproxy', '*')
+    }
+    if ($rawProxy -notmatch '^[a-zA-Z][a-zA-Z0-9+.-]*://') {
+      $rawProxy = "http://$rawProxy"
+    }
+    if ($rawProxy -notmatch '^(?i)https?://') {
+      throw "Unsupported proxy scheme in `"$rawProxy`": OpenClaw requires http://, https://, or `"none`"."
+    }
+    return @('--proxy', $rawProxy)
   }
-  $envP = ($env:HTTPS_PROXY, $env:HTTP_PROXY | Where-Object { $_ } | Select-Object -First 1)
-  if ($envP) { return $envP.Trim() }
-  return ''
+
+  $envProxy = ''
+  foreach ($candidate in @($env:HTTPS_PROXY, $env:HTTP_PROXY)) {
+    if ($candidate -and $candidate.Trim()) {
+      $envProxy = $candidate.Trim()
+      break
+    }
+  }
+  if ($envProxy) {
+    if ($envProxy -match '^(?i)(none|direct|off|false)$') {
+      return @('--noproxy', '*')
+    }
+    if ($envProxy -notmatch '^[a-zA-Z][a-zA-Z0-9+.-]*://') {
+      $envProxy = "http://$envProxy"
+    }
+    if ($envProxy -match '^(?i)https?://') {
+      return @('--proxy', $envProxy)
+    }
+  }
+  return @()
 }
 
 $SelectedNode = $null
@@ -68,27 +103,22 @@ if (-not $SelectedNode) {
   $url = "https://nodejs.org/dist/$TargetNodeVersion/$zipName"
   $shaUrl = "https://nodejs.org/dist/$TargetNodeVersion/SHASUMS256.txt"
   $runtimeBase = Join-Path $RepoRoot 'runtime'
-  New-Item -ItemType Directory -Force -Path $runtimeBase | Out-Null
+  [System.IO.Directory]::CreateDirectory($runtimeBase) | Out-Null
   $zipPath = Join-Path $runtimeBase $zipName
   $shaFile = Join-Path $runtimeBase 'SHASUMS256.txt'
-
-  $bootProxy = Resolve-BootstrapProxy $ForwardArgs
-  $curlProxyArgs = @()
-  if ($bootProxy -eq 'none') {
-    $curlProxyArgs = @('--noproxy', '*')
-  } elseif ($bootProxy) {
-    $curlProxyArgs = @('--proxy', $bootProxy)
-  }
+  $sysCurl = Join-Path $env:SystemRoot 'System32\curl.exe'
+  $curlExe = if (Test-Path -LiteralPath $sysCurl) { $sysCurl } else { 'curl.exe' }
+  $curlProxyArgs = @(Resolve-BootstrapCurlProxyArgs $ForwardArgs)
 
   Write-Host "[Bootstrap] OpenClaw requires Node.js >=24.16.0 <25 || >=26.1.0." -ForegroundColor Cyan
   Write-Host "[Bootstrap] Downloading portable Node.js $TargetNodeVersion ($arch) into ./runtime/node ..." -ForegroundColor Cyan
-  & curl.exe -fL --retry 3 @curlProxyArgs -o $zipPath $url
+  & $curlExe -fL --retry 3 @curlProxyArgs -o $zipPath $url
   if ($LASTEXITCODE -ne 0) {
     throw "Failed to download portable Node.js from $url"
   }
 
   Write-Host "[Bootstrap] Verifying official Node.js SHA-256 checksum ..." -ForegroundColor Cyan
-  & curl.exe -fsSL --retry 3 @curlProxyArgs -o $shaFile $shaUrl
+  & $curlExe -fsSL --retry 3 @curlProxyArgs -o $shaFile $shaUrl
   if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $shaFile)) {
     Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue
     throw "Failed to download official checksum file from $shaUrl"
@@ -114,10 +144,11 @@ if (-not $SelectedNode) {
 
   $extractTmp = Join-Path $runtimeBase '_extract_tmp'
   if (Test-Path -LiteralPath $extractTmp) { Remove-Item -LiteralPath $extractTmp -Recurse -Force }
-  Expand-Archive -LiteralPath $zipPath -DestinationPath $extractTmp -Force
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+  [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $extractTmp)
   $innerFolder = Join-Path $extractTmp "node-$TargetNodeVersion-win-$arch"
   if (Test-Path -LiteralPath $PortableNodeDir) { Remove-Item -LiteralPath $PortableNodeDir -Recurse -Force }
-  Move-Item -LiteralPath $innerFolder -Destination $PortableNodeDir
+  [System.IO.Directory]::Move($innerFolder, $PortableNodeDir)
   Remove-Item -LiteralPath $extractTmp -Recurse -Force -ErrorAction SilentlyContinue
   Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue
   $SelectedNode = $PortableNodeExe
@@ -125,5 +156,9 @@ if (-not $SelectedNode) {
 }
 
 $env:PATH = "$(Split-Path -Parent $SelectedNode);$env:PATH"
-& $SelectedNode (Join-Path $PSScriptRoot 'setup.mjs') @ForwardArgs
+if ($ForwardArgs -and $ForwardArgs.Count -gt 0) {
+  & $SelectedNode (Join-Path $PSScriptRoot 'setup.mjs') @ForwardArgs
+} else {
+  & $SelectedNode (Join-Path $PSScriptRoot 'setup.mjs')
+}
 exit $LASTEXITCODE
