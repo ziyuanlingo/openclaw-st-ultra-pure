@@ -4,7 +4,7 @@
 
 **Zero-Overhead SillyTavern (OpenAI-Compatible) Passthrough Plugin & One-Click Portable Gateway Kit for OpenClaw (`Google AI Ultra Plan`)**
 
-[![Version](https://img.shields.io/badge/Version-v1.0.11-ec6aa0.svg)](https://github.com/ziyuanlingo/openclaw-st-ultra-pure/releases/tag/v1.0.11)
+[![Version](https://img.shields.io/badge/Version-v1.0.12-ec6aa0.svg)](https://github.com/ziyuanlingo/openclaw-st-ultra-pure/releases/tag/v1.0.12)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![OpenClaw](https://img.shields.io/badge/OpenClaw-2026.12%2B-00b894.svg)](https://docs.openclaw.ai/providers/google-ai-ultra-plan)
 [![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero-brightgreen.svg)](./plugins/st-ultra-pure/index.mjs)
@@ -121,6 +121,8 @@ When pairing `st-ultra-pure` with complex SillyTavern presets, worldbooks, or to
    - In **Method A (Standalone Portable Kit)**, `interceptAllOpenAiRequests` defaults to `true` so every `/v1/chat/completions` request is purified even if you select the default `openclaw` model ID in SillyTavern.
    - If you share a **single global OpenClaw Gateway (Method B)** with non-roleplay coding clients or personal assistants on `/v1/chat/completions`, set `"interceptAllOpenAiRequests": false` in `plugins.entries.st-ultra-pure.config` (already the default in [`examples/openclaw.st-snippet.json`](./examples/openclaw.st-snippet.json)) so zero-base stripping applies **exclusively** to `st-*` model IDs!
    - *`@D 0` & Pseudo-Prefill Tip*: OpenClaw's `/v1/chat/completions` ingress hoists all `system` / `developer` messages into top-level `systemInstruction` and anchors the conversation end on the final `user` (or `tool`) message. For in-chat `@D 0` director/status prompts that rely on strong tail recency bias, set their SillyTavern injection role to **`User`**; and if your preset uses an `assistant` pseudo-prefill near the end, keep a lightweight trailing `user` entry right after it.
+5. **Long-Context Tool-Call Timeout & SSE Keep-Alive (`v1.0.12+`)**:
+   - OpenClaw enforces a 120s default cloud LLM first-event/idle timeout and buffers `tool_calls` before emitting OpenAI SSE chunks. `v1.0.12+` sets `models.providers.google.timeoutSeconds: 1800` (30 min) natively in generated configs/snippets and enables idle `: keep-alive` SSE comments every `15` seconds (`sseKeepAliveSeconds`, set `0` to disable) while clearing socket idle timeouts on `text/event-stream` responses.
 
 ---
 

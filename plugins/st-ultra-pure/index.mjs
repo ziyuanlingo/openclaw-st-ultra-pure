@@ -1,7 +1,12 @@
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 
 const PLUGIN_ID = 'st-ultra-pure';
+const DEFAULT_SSE_KEEP_ALIVE_SECONDS = 15;
+const MAX_SSE_KEEP_ALIVE_SECONDS = 3600;
+const SSE_KEEP_ALIVE_FRAME = ': keep-alive\n\n';
+const SSE_KEEP_ALIVE_PATCH_KEY = Symbol.for('openclaw.stUltraPure.sseKeepAlivePatch');
 const INBOUND_CTX_SENTINEL = '⟦openclaw:ctx⟧';
 const CHANNEL_CONTEXT_HEADER = `Context: ${INBOUND_CTX_SENTINEL}`;
 const OPENCLAW_IDENTITY_LINE = 'You are a personal assistant running inside OpenClaw.';
@@ -1783,11 +1788,279 @@ function writeDebugSummary(cfg, summary) {
   }
 }
 
+export function normalizeSseKeepAliveSeconds(value) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return DEFAULT_SSE_KEEP_ALIVE_SECONDS;
+  }
+  if (value <= 0) return 0;
+  return Math.min(MAX_SSE_KEEP_ALIVE_SECONDS, Math.floor(value));
+}
+
+function readHeaderCaseInsensitive(headers, targetLower) {
+  if (!headers) return undefined;
+  if (Array.isArray(headers)) {
+    // Node `writeHead` accepts either `[k, v, k2, v2, ...]` or `[[k, v], ...]`
+    if (headers.length > 0 && Array.isArray(headers[0])) {
+      for (const pair of headers) {
+        if (Array.isArray(pair) && typeof pair[0] === 'string' && pair[0].toLowerCase() === targetLower) {
+          return pair[1];
+        }
+      }
+      return undefined;
+    }
+    for (let i = 0; i + 1 < headers.length; i += 2) {
+      if (typeof headers[i] === 'string' && headers[i].toLowerCase() === targetLower) {
+        return headers[i + 1];
+      }
+    }
+    return undefined;
+  }
+  if (typeof headers === 'object') {
+    for (const [k, v] of Object.entries(headers)) {
+      if (k.toLowerCase() === targetLower) return v;
+    }
+  }
+  return undefined;
+}
+
+function headerValueToString(val) {
+  if (typeof val === 'string') return val;
+  if (Array.isArray(val)) return val.join(', ');
+  return '';
+}
+
+function parseWriteHeadArgs(args) {
+  const statusCode = typeof args[0] === 'number' ? args[0] : undefined;
+  let headers;
+  if (args.length >= 3 && args[2] && typeof args[2] === 'object') {
+    headers = args[2];
+  } else if (args.length >= 2 && args[1] && typeof args[1] === 'object') {
+    headers = args[1];
+  }
+  return { statusCode, headers };
+}
+
+function isSseServerResponse(res, explicitStatusCode, explicitHeaders) {
+  if (!res || typeof res !== 'object' || res.writableEnded || res.destroyed) return false;
+  const statusCode = explicitStatusCode ?? res.statusCode;
+  if (typeof statusCode === 'number' && (statusCode < 200 || statusCode >= 300)) return false;
+
+  const contentLength =
+    readHeaderCaseInsensitive(explicitHeaders, 'content-length') ?? res.getHeader?.('content-length');
+  if (contentLength !== undefined) return false;
+
+  const rawContentType =
+    readHeaderCaseInsensitive(explicitHeaders, 'content-type') ?? res.getHeader?.('content-type');
+  return headerValueToString(rawContentType).toLowerCase().includes('text/event-stream');
+}
+
+function updateSseTail(state, chunk) {
+  if (chunk === undefined || chunk === null) return;
+  let bytes;
+  let len = 0;
+  if (typeof chunk === 'string') {
+    len = chunk.length;
+    if (len === 0) return;
+    const start = Math.max(0, len - 4);
+    bytes = [];
+    for (let i = start; i < len; i++) {
+      bytes.push(chunk.charCodeAt(i));
+    }
+  } else if (ArrayBuffer.isView(chunk)) {
+    const view = new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    len = view.byteLength;
+    if (len === 0) return;
+    const start = Math.max(0, len - 4);
+    bytes = [];
+    for (let i = start; i < len; i++) {
+      bytes.push(view[i]);
+    }
+  } else {
+    return;
+  }
+
+  state.sawBodyWrite = true;
+  state.lastActivityAt = Date.now();
+  const merged = bytes.length >= 4 ? bytes.slice(-4) : [...state.tail, ...bytes].slice(-4);
+  state.tail = merged;
+}
+
+function isAtSseFrameBoundary(state) {
+  if (!state.sawBodyWrite) return true;
+  const t = state.tail;
+  const n = t.length;
+  if (n >= 2 && t[n - 2] === 10 && t[n - 1] === 10) return true;
+  if (n >= 2 && t[n - 2] === 13 && t[n - 1] === 13) return true;
+  if (n >= 4 && t[n - 4] === 13 && t[n - 3] === 10 && t[n - 2] === 13 && t[n - 1] === 10) return true;
+  return false;
+}
+
+function attachSseKeepAlive(res, patchState) {
+  const existing = patchState.states.get(res);
+  if (existing && typeof existing === 'object') return existing;
+  if (res.writableEnded || res.destroyed) return null;
+
+  try {
+    if (typeof res.socket?.setTimeout === 'function') {
+      res.socket.setTimeout(0);
+    }
+  } catch {
+    /* ignore */
+  }
+
+  const state = {
+    timer: null,
+    lastActivityAt: Date.now(),
+    sawBodyWrite: false,
+    tail: [],
+    closed: false,
+  };
+  patchState.states.set(res, state);
+
+  const cleanup = () => {
+    if (state.closed) return;
+    state.closed = true;
+    if (state.timer !== null) {
+      clearInterval(state.timer);
+      state.timer = null;
+    }
+    res.removeListener?.('close', cleanup);
+    res.removeListener?.('finish', cleanup);
+    res.removeListener?.('error', cleanup);
+    patchState.states.delete(res);
+  };
+
+  res.once?.('close', cleanup);
+  res.once?.('finish', cleanup);
+  res.once?.('error', cleanup);
+
+  const intervalMs = patchState.intervalMs;
+  if (intervalMs > 0) {
+    state.timer = setInterval(() => {
+      if (
+        state.closed ||
+        patchState.intervalMs <= 0 ||
+        res.writableEnded ||
+        res.destroyed ||
+        res.socket?.destroyed
+      ) {
+        cleanup();
+        return;
+      }
+      if (res.writableNeedDrain) return;
+      if (Date.now() - state.lastActivityAt < patchState.intervalMs) return;
+      if (!isAtSseFrameBoundary(state)) return;
+
+      state.lastActivityAt = Date.now();
+      try {
+        patchState.origWrite.call(res, SSE_KEEP_ALIVE_FRAME);
+      } catch {
+        cleanup();
+      }
+    }, intervalMs);
+    state.timer.unref?.();
+  }
+
+  return state;
+}
+
+/**
+ * Idempotently patch `http.ServerResponse.prototype` to send idle `: keep-alive\n\n` SSE comments
+ * on active `text/event-stream` responses and disable socket idle timeout (`setTimeout(0)`).
+ * Covers both `flushHeaders()` (used by OpenClaw `setSseHeaders`) and `writeHead()` / `write()`.
+ */
+export function installSseKeepAlivePatch(options = {}) {
+  const rawInterval = options?.intervalMs;
+  const intervalMs =
+    typeof rawInterval === 'number' && Number.isFinite(rawInterval)
+      ? rawInterval <= 0
+        ? 0
+        : Math.max(10, Math.floor(rawInterval))
+      : DEFAULT_SSE_KEEP_ALIVE_SECONDS * 1000;
+
+  const existing = globalThis[SSE_KEEP_ALIVE_PATCH_KEY];
+  if (existing?.installed) {
+    existing.intervalMs = intervalMs;
+    return existing;
+  }
+
+  const proto = http.ServerResponse.prototype;
+  const origWriteHead = proto.writeHead;
+  const origFlushHeaders = proto.flushHeaders;
+  const origWrite = proto.write;
+
+  const patchState = {
+    installed: true,
+    intervalMs,
+    origWriteHead,
+    origFlushHeaders,
+    origWrite,
+    states: new WeakMap(),
+  };
+
+  proto.writeHead = function patchedWriteHead(...args) {
+    const { statusCode, headers } = parseWriteHeadArgs(args);
+    const ret = origWriteHead.apply(this, args);
+    if (patchState.intervalMs > 0 && isSseServerResponse(this, statusCode, headers)) {
+      attachSseKeepAlive(this, patchState);
+    } else if (this.headersSent && !patchState.states.has(this)) {
+      patchState.states.set(this, false);
+    }
+    return ret;
+  };
+
+  if (typeof origFlushHeaders === 'function') {
+    proto.flushHeaders = function patchedFlushHeaders(...args) {
+      const ret = origFlushHeaders.apply(this, args);
+      if (patchState.intervalMs > 0 && isSseServerResponse(this)) {
+        attachSseKeepAlive(this, patchState);
+      } else if (this.headersSent && !patchState.states.has(this)) {
+        patchState.states.set(this, false);
+      }
+      return ret;
+    };
+  }
+
+  proto.write = function patchedWrite(chunk, ...rest) {
+    let state = patchState.states.get(this);
+    if (state === undefined) {
+      if (patchState.intervalMs > 0 && isSseServerResponse(this)) {
+        state = attachSseKeepAlive(this, patchState);
+      } else if (this.headersSent) {
+        patchState.states.set(this, false);
+        state = false;
+      }
+    }
+    if (state && typeof state === 'object') {
+      updateSseTail(state, chunk);
+    }
+    return origWrite.call(this, chunk, ...rest);
+  };
+
+  globalThis[SSE_KEEP_ALIVE_PATCH_KEY] = patchState;
+  return patchState;
+}
+
+export function uninstallSseKeepAlivePatch() {
+  const existing = globalThis[SSE_KEEP_ALIVE_PATCH_KEY];
+  if (!existing?.installed) return false;
+  const proto = http.ServerResponse.prototype;
+  proto.writeHead = existing.origWriteHead;
+  if (typeof existing.origFlushHeaders === 'function') {
+    proto.flushHeaders = existing.origFlushHeaders;
+  }
+  proto.write = existing.origWrite;
+  existing.intervalMs = 0;
+  existing.installed = false;
+  delete globalThis[SSE_KEEP_ALIVE_PATCH_KEY];
+  return true;
+}
+
 const pluginEntry = {
   id: PLUGIN_ID,
   name: 'SillyTavern Pure Passthrough',
   description:
-    'Zero-overhead SillyTavern passthrough for OpenClaw Gateway: strips all built-in OpenClaw tools, base system prompt & hidden metadata across Google Interactions API (Ultra Subscription), Google Generative AI, OpenAI Chat/Responses, and Anthropic transports while 100% preserving SillyTavern client tools and multi-turn history.',
+    'Zero-overhead SillyTavern passthrough for OpenClaw Gateway: strips all built-in OpenClaw tools, base system prompt & hidden metadata across Google Interactions API (Ultra Subscription), Google Generative AI, OpenAI Chat/Responses, and Anthropic transports while 100% preserving SillyTavern client tools, multi-turn history, and SSE keep-alive heartbeats.',
   register(api) {
     const rawCfg = isRecord(api?.pluginConfig) ? api.pluginConfig : {};
     const cfg = {
@@ -1797,7 +2070,12 @@ const pluginEntry = {
       firstTurnPlaceholder: normalizeFirstTurnPlaceholder(rawCfg.firstTurnPlaceholder),
       customSystemPrompt: typeof rawCfg.customSystemPrompt === 'string' ? rawCfg.customSystemPrompt : '',
       debugDumpLastPayload: rawCfg.debugDumpLastPayload === true,
+      sseKeepAliveSeconds: normalizeSseKeepAliveSeconds(rawCfg.sseKeepAliveSeconds),
     };
+
+    if (cfg.enabled !== false) {
+      installSseKeepAlivePatch({ intervalMs: cfg.sseKeepAliveSeconds * 1000 });
+    }
 
     api.on('before_model_request', (event, ctx) => {
       if (!shouldInterceptContext(ctx, cfg)) return undefined;

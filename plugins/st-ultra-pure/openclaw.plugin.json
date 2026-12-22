@@ -2,7 +2,7 @@
   "id": "st-ultra-pure",
   "name": "SillyTavern Pure Passthrough",
   "description": "Strips OpenClaw's built-in ~15k-token agent base prompt, hidden toolSearch tools, and inbound metadata blocks across Google Interactions, Google Generative AI, OpenAI, and Anthropic transports while restoring native multi-turn SillyTavern history.",
-  "version": "1.0.11",
+  "version": "1.0.12",
   "categories": [
     "other"
   ],
@@ -45,6 +45,13 @@
         "type": "boolean",
         "default": false,
         "description": "Write sanitized metadata of the last transformed model request to OPENCLAW_STATE_DIR/st-last-payload-summary.json."
+      },
+      "sseKeepAliveSeconds": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 3600,
+        "default": 15,
+        "description": "Send ': keep-alive' SSE comments every N seconds on idle text/event-stream responses (0 disables heartbeats)."
       }
     }
   }

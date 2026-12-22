@@ -18,6 +18,13 @@
       }
     }
   },
+  "models": {
+    "providers": {
+      "google": {
+        "timeoutSeconds": 1800
+      }
+    }
+  },
   "agents": {
     "ownership": "explicit",
     "defaults": {
@@ -681,7 +688,8 @@
           "unfoldMultiTurnHistory": true,
           "firstTurnPlaceholder": "[Start]",
           "customSystemPrompt": "",
-          "debugDumpLastPayload": false
+          "debugDumpLastPayload": false,
+          "sseKeepAliveSeconds": 15
         }
       }
     }

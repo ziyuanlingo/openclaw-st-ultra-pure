@@ -369,7 +369,7 @@ export function ensureOpenClawPostinstall(appDir, nodeExecPath = process.execPat
 
 const I18N = {
   en: {
-    banner: 'OpenClaw x SillyTavern (Google AI Ultra) — Zero-Overhead Setup Wizard (v1.0.11)',
+    banner: 'OpenClaw x SillyTavern (Google AI Ultra) — Zero-Overhead Setup Wizard (v1.0.12)',
     askProxy: 'Outbound HTTP proxy URL (press Enter for default, or type "none" for direct connection)',
     invalidProxy:
       'Invalid proxy URL. Use http://127.0.0.1:7890, http://127.0.0.1:10809, [::1]:7890, or "none" (socks5:// is not supported by OpenClaw).',
@@ -394,7 +394,7 @@ const I18N = {
     modelHint: '   - Click Connect and pick any openclaw/st-gemini-* model + thinking tier from the dropdown!',
   },
   ja: {
-    banner: 'OpenClaw x SillyTavern (Google AI Ultra) — ゼロオーバーヘッド自動構築ウィザード (v1.0.11)',
+    banner: 'OpenClaw x SillyTavern (Google AI Ultra) — ゼロオーバーヘッド自動構築ウィザード (v1.0.12)',
     askProxy: '外部接続用 HTTP プロキシ URL（Enter で既定値、直接接続する場合は "none" と入力）',
     invalidProxy:
       '無効なプロキシ URL です。http://127.0.0.1:7890、http://127.0.0.1:10809、[::1]:7890、または "none" を入力してください（socks5:// は非対応）。',
@@ -419,7 +419,7 @@ const I18N = {
     modelHint: '   - Connect を押すと、モデル一覧から openclaw/st-gemini-*（思考レベル別）をそのまま選択できます！',
   },
   zh: {
-    banner: 'OpenClaw x SillyTavern (Google AI Ultra) — 酒馆零底座透明反代一键部署向导 (v1.0.11)',
+    banner: 'OpenClaw x SillyTavern (Google AI Ultra) — 酒馆零底座透明反代一键部署向导 (v1.0.12)',
     askProxy: '外网 HTTP 代理地址（直接回车使用默认值；海外直连无需代理请输入 "none"）',
     invalidProxy:
       '代理地址格式无效：请填写 http://127.0.0.1:7890、http://127.0.0.1:10809、[::1]:7890 或 "none"（OpenClaw 仅支持 HTTP/HTTPS 代理，v2rayN 请填 HTTP 端口如 10809）。',
@@ -619,6 +619,12 @@ export function sanitizePluginUserConfig(existingPluginConfig) {
         : '[Start]',
     customSystemPrompt: typeof src.customSystemPrompt === 'string' ? src.customSystemPrompt : '',
     debugDumpLastPayload: typeof src.debugDumpLastPayload === 'boolean' ? src.debugDumpLastPayload : false,
+    sseKeepAliveSeconds:
+      typeof src.sseKeepAliveSeconds === 'number' && Number.isFinite(src.sseKeepAliveSeconds)
+        ? src.sseKeepAliveSeconds <= 0
+          ? 0
+          : Math.min(3600, Math.floor(src.sseKeepAliveSeconds))
+        : 15,
   };
 }
 
@@ -730,6 +736,14 @@ export function buildOpenClawConfig({
       codeMode: false,
       swarm: false,
       updatePlan: false,
+    },
+    models: {
+      providers: {
+        google: {
+          // Override OpenClaw's hardcoded 120s cloud LLM idle/first-event watchdog for long context + tool_calls.
+          timeoutSeconds: 1800,
+        },
+      },
     },
     agents: {
       ownership: 'explicit',

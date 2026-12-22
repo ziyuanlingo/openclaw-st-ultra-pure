@@ -4,7 +4,7 @@
 
 **专为酒馆（SillyTavern）打造的 OpenClaw（Google AI Ultra 订阅计划）零底座透明直通插件与跨平台一键便携部署套件**
 
-[![Version](https://img.shields.io/badge/Version-v1.0.11-ec6aa0.svg)](https://github.com/ziyuanlingo/openclaw-st-ultra-pure/releases/tag/v1.0.11)
+[![Version](https://img.shields.io/badge/Version-v1.0.12-ec6aa0.svg)](https://github.com/ziyuanlingo/openclaw-st-ultra-pure/releases/tag/v1.0.12)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![OpenClaw](https://img.shields.io/badge/OpenClaw-2026.12%2B-00b894.svg)](https://docs.openclaw.ai/providers/google-ai-ultra-plan)
 [![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero-brightgreen.svg)](./plugins/st-ultra-pure/index.mjs)
@@ -120,6 +120,8 @@ Google AI Ultra 计划在 OpenClaw 中提供**专用的月度共享 Token 额度
 4. **`interceptAllOpenAiRequests` 拦截范围与 `@D 0` 深度注入小贴士**：
    - **方式 A（独立绿色便携套件）**默认 `interceptAllOpenAiRequests: true` 开箱即用；**方式 B（共用全局 OpenClaw 网关）**的 [`examples/openclaw.st-snippet.json`](./examples/openclaw.st-snippet.json) 已默认设为 `false`，仅精准净化 `st-*` 酒馆专属档位而不影响其他客户端。
    - *`@D 0` 与尾部伪 Prefill 贴士*：OpenClaw 的 `/v1/chat/completions` 入口会将所有 `system` / `developer` 消息统一抽离合并至顶部 `systemInstruction`，并以最后一条 `user`（或 `tool`）消息作为收尾锚点。因此对依赖沉底“近因权重”的 `@D 0` 状态栏或导演指令，建议在酒馆中将其注入角色设为 **`User`**；若尾部使用 `assistant` 伪 Prefill，请在其后紧跟一条轻量 `user` 护尾条目。
+5. **超长上下文工具调用防超时与 SSE 保活心跳（`v1.0.12+`）**：
+   - OpenClaw 默认对云端模型施加 `120s` 首包/空闲超时，且 `/v1/chat/completions` 在整段 `tool_calls` 参数生成完毕前不会吐出增量 chunk。`v1.0.12+` 默认写入原生 `models.providers.google.timeoutSeconds: 1800`（30 分钟）彻底解除 120s 限制，并在插件层对空闲的 `text/event-stream` 响应每隔 `15` 秒自动发送 `: keep-alive` SSE 注释心跳（可通过 `sseKeepAliveSeconds` 调整，设为 `0` 关闭）及关闭 socket 空闲超时。
 
 ---
 

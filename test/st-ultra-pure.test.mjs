@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -10,8 +11,10 @@ import pluginEntry, {
   cloneGeminiContentsShallow,
   cloneInteractionsInputShallow,
   extractPureTavernSystemPrompt,
+  installSseKeepAlivePatch,
   isGoogleInteractionsPayload,
   isGoogleVideoSlotPlaceholder,
+  normalizeSseKeepAliveSeconds,
   parsePackedHistoryTurns,
   purifyAnthropicPayload,
   readContentUnionText,
@@ -20,6 +23,7 @@ import pluginEntry, {
   unfoldPackedInteractionsInput,
   unfoldPackedOpenAiMessages,
   unfoldPackedOpenAiResponsesInput,
+  uninstallSseKeepAlivePatch,
 } from '../plugins/st-ultra-pure/index.mjs';
 import {
   BUILTIN_TOOL_DENYLIST,
@@ -1451,7 +1455,7 @@ test('K-1..K-6: IPv6/auth proxy validation & password masking, ProxyConfigSchema
   const pluginManifest = JSON.parse(
     stripUtf8Bom(fs.readFileSync(path.join(REPO_ROOT, 'plugins', 'st-ultra-pure', 'openclaw.plugin.json'), 'utf8'))
   );
-  assert.equal(rootPkg.version, '1.0.11');
+  assert.equal(rootPkg.version, '1.0.12');
   assert.equal(pluginPkg.version, rootPkg.version);
   assert.equal(pluginManifest.version, rootPkg.version);
 
@@ -1755,6 +1759,7 @@ test('v1.0.11 fixes: Anthropic leading user alignment, --target-dir asset sync, 
     firstTurnPlaceholder: '[开场]',
     customSystemPrompt: 'Stay poetic.',
     debugDumpLastPayload: true,
+    sseKeepAliveSeconds: 15,
   });
   assert.deepEqual(sanitizePluginUserConfig(null), {
     enabled: true,
@@ -1763,6 +1768,7 @@ test('v1.0.11 fixes: Anthropic leading user alignment, --target-dir asset sync, 
     firstTurnPlaceholder: '[Start]',
     customSystemPrompt: '',
     debugDumpLastPayload: false,
+    sseKeepAliveSeconds: 15,
   });
 
   // CalVer / SemVer comparison & interactive rollback prompt answers
@@ -1826,23 +1832,27 @@ test('v1.0.11 fixes: Anthropic leading user alignment, --target-dir asset sync, 
       hooks.set(name, fn);
     },
   });
-  const gemCfgOnlyOut = hooks.get('before_model_request')(
-    {
-      runtime: 'embedded',
-      provider: 'google-vertex',
-      model: 'gemini-4-carbon',
-      payload: {
-        contents: [{ role: 'user', parts: [{ text: 'Hello' }] }],
-        config: { temperature: 0.8 },
+  try {
+    const gemCfgOnlyOut = hooks.get('before_model_request')(
+      {
+        runtime: 'embedded',
+        provider: 'google-vertex',
+        model: 'gemini-4-carbon',
+        payload: {
+          contents: [{ role: 'user', parts: [{ text: 'Hello' }] }],
+          config: { temperature: 0.8 },
+        },
       },
-    },
-    { agentId: 'st-gemini-4-carbon-medium', sessionKey: 'agent:st-gemini-4-carbon-medium:openai:cfgonly' }
-  );
-  assert.equal('systemInstruction' in gemCfgOnlyOut.payload, false);
-  assert.deepEqual(gemCfgOnlyOut.payload.config, {
-    temperature: 0.8,
-    systemInstruction: { parts: [{ text: 'Fallback Lore' }] },
-  });
+      { agentId: 'st-gemini-4-carbon-medium', sessionKey: 'agent:st-gemini-4-carbon-medium:openai:cfgonly' }
+    );
+    assert.equal('systemInstruction' in gemCfgOnlyOut.payload, false);
+    assert.deepEqual(gemCfgOnlyOut.payload.config, {
+      temperature: 0.8,
+      systemInstruction: { parts: [{ text: 'Fallback Lore' }] },
+    });
+  } finally {
+    uninstallSseKeepAlivePatch();
+  }
 
   // 6. P2-2 & P2-4: `bootstrap.ps1` / `setup.sh` continue past `--` for `--proxy`, WOW64 ARM64 detection & screenshot redaction note
   const bootPs1 = fs.readFileSync(path.join(REPO_ROOT, 'scripts', 'bootstrap.ps1'), 'utf8');
@@ -1855,4 +1865,147 @@ test('v1.0.11 fixes: Anthropic leading user alignment, --target-dir asset sync, 
   const launcherSrc = fs.readFileSync(path.join(REPO_ROOT, 'scripts', 'launcher.mjs'), 'utf8');
   assert.ok(launcherSrc.includes('redact before sharing screenshots'));
   assert.ok(launcherSrc.includes('截屏求助请注意打码'));
+});
+
+test('v1.0.12 fixes: Google timeoutSeconds 1800 default & idempotent SSE keep-alive heartbeat shield', async () => {
+  // 1. Config & snippet default to models.providers.google.timeoutSeconds = 1800 & sseKeepAliveSeconds = 15
+  const built = buildOpenClawConfig({ baseDir: REPO_ROOT, port: 18789, token: 'tok-v1012' });
+  assert.equal(built.models?.providers?.google?.timeoutSeconds, 1800);
+  assert.equal(built.plugins?.entries?.['st-ultra-pure']?.config?.sseKeepAliveSeconds, 15);
+
+  const rebuiltWithZero = buildOpenClawConfig({
+    baseDir: REPO_ROOT,
+    port: 18789,
+    token: 'tok-v1012',
+    existingPluginConfig: { sseKeepAliveSeconds: 0 },
+  });
+  assert.equal(rebuiltWithZero.plugins.entries['st-ultra-pure'].config.sseKeepAliveSeconds, 0);
+
+  const snippet = JSON.parse(
+    stripUtf8Bom(fs.readFileSync(path.join(REPO_ROOT, 'examples', 'openclaw.st-snippet.json'), 'utf8'))
+  );
+  assert.equal(snippet.models?.providers?.google?.timeoutSeconds, 1800);
+  assert.equal(snippet.plugins?.entries?.['st-ultra-pure']?.config?.sseKeepAliveSeconds, 15);
+
+  const manifest = JSON.parse(
+    stripUtf8Bom(fs.readFileSync(path.join(REPO_ROOT, 'plugins', 'st-ultra-pure', 'openclaw.plugin.json'), 'utf8'))
+  );
+  assert.equal(manifest.configSchema.properties.sseKeepAliveSeconds.default, 15);
+  assert.equal(manifest.configSchema.properties.sseKeepAliveSeconds.minimum, 0);
+
+  // 2. normalizeSseKeepAliveSeconds edge cases
+  assert.equal(normalizeSseKeepAliveSeconds(undefined), 15);
+  assert.equal(normalizeSseKeepAliveSeconds(Number.NaN), 15);
+  assert.equal(normalizeSseKeepAliveSeconds('15'), 15);
+  assert.equal(normalizeSseKeepAliveSeconds(0), 0);
+  assert.equal(normalizeSseKeepAliveSeconds(-5), 0);
+  assert.equal(normalizeSseKeepAliveSeconds(12.9), 12);
+  assert.equal(normalizeSseKeepAliveSeconds(9999), 3600);
+
+  // 3. Live HTTP server test for idempotent patch, flushHeaders SSE path, writeHead SSE path, partial-frame safety & non-SSE isolation
+  uninstallSseKeepAlivePatch();
+  const origWriteHead = http.ServerResponse.prototype.writeHead;
+  const origFlushHeaders = http.ServerResponse.prototype.flushHeaders;
+  const origWrite = http.ServerResponse.prototype.write;
+
+  try {
+    const patch1 = installSseKeepAlivePatch({ intervalMs: 40 });
+    const wrappedWrite = http.ServerResponse.prototype.write;
+    const patch2 = installSseKeepAlivePatch({ intervalMs: 40 });
+    assert.equal(patch1, patch2, 'installSseKeepAlivePatch must be idempotent across repeated registrations');
+    assert.equal(http.ServerResponse.prototype.write, wrappedWrite, 'must not double-wrap prototype.write');
+
+    const socketTimeouts = [];
+    const server = http.createServer((req, res) => {
+      if (req.url === '/sse-flush') {
+        res.statusCode = 200;
+        res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-cache');
+        res.flushHeaders();
+        socketTimeouts.push(res.socket?.timeout ?? null);
+        res.write('data: {"role":"assistant"}\n\n');
+        setTimeout(() => {
+          res.write('data: [DONE]\n\n');
+          res.end();
+        }, 160);
+        return;
+      }
+      if (req.url === '/sse-writehead') {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        setTimeout(() => {
+          res.end('data: ok\n\n');
+        }, 120);
+        return;
+      }
+      if (req.url === '/sse-partial') {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.write('data: {"incomplete":');
+        setTimeout(() => {
+          res.write('true}\n\n');
+          res.end();
+        }, 120);
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      setTimeout(() => {
+        res.end(JSON.stringify({ ok: true }));
+      }, 110);
+    });
+
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address();
+    const fetchText = urlPath =>
+      new Promise((resolve, reject) => {
+        http
+          .get(`http://127.0.0.1:${port}${urlPath}`, res => {
+            let body = '';
+            res.setEncoding('utf8');
+            res.on('data', chunk => {
+              body += chunk;
+            });
+            res.on('end', () => resolve({ status: res.statusCode, body }));
+          })
+          .on('error', reject);
+      });
+
+    try {
+      const flushRes = await fetchText('/sse-flush');
+      assert.equal(flushRes.status, 200);
+      assert.ok(flushRes.body.includes(': keep-alive\n\n'), `expected keep-alive frame, got: ${flushRes.body}`);
+      assert.ok(flushRes.body.includes('data: [DONE]\n\n'));
+      assert.equal(socketTimeouts[0], 0, 'SSE response socket idle timeout must be disabled (0)');
+
+      const headRes = await fetchText('/sse-writehead');
+      assert.equal(headRes.status, 200);
+      assert.ok(headRes.body.includes(': keep-alive\n\n'), `expected keep-alive on writeHead SSE, got: ${headRes.body}`);
+
+      const partialRes = await fetchText('/sse-partial');
+      assert.equal(partialRes.status, 200);
+      assert.equal(
+        partialRes.body,
+        'data: {"incomplete":true}\n\n',
+        'must not inject : keep-alive mid-frame before terminating blank line'
+      );
+
+      const jsonRes = await fetchText('/json');
+      assert.equal(jsonRes.status, 200);
+      assert.equal(jsonRes.body, '{"ok":true}', 'non-SSE responses must never receive : keep-alive');
+
+      // Disabling via intervalMs=0 stops attaching/emitting keep-alives immediately
+      installSseKeepAlivePatch({ intervalMs: 0 });
+      const disabledRes = await fetchText('/sse-flush');
+      assert.equal(
+        disabledRes.body.includes(': keep-alive\n\n'),
+        false,
+        'intervalMs=0 must disable SSE keep-alive heartbeats'
+      );
+    } finally {
+      await new Promise(resolve => server.close(resolve));
+    }
+  } finally {
+    uninstallSseKeepAlivePatch();
+    assert.equal(http.ServerResponse.prototype.writeHead, origWriteHead);
+    assert.equal(http.ServerResponse.prototype.flushHeaders, origFlushHeaders);
+    assert.equal(http.ServerResponse.prototype.write, origWrite);
+  }
 });

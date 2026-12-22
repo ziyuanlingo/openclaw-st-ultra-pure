@@ -4,7 +4,7 @@
 
 **SillyTavern 向け OpenClaw（Google AI Ultra プラン対応）ゼロオーバーヘッド透過プロキシプラグイン＆ワンクリック構築キット**
 
-[![Version](https://img.shields.io/badge/Version-v1.0.11-ec6aa0.svg)](https://github.com/ziyuanlingo/openclaw-st-ultra-pure/releases/tag/v1.0.11)
+[![Version](https://img.shields.io/badge/Version-v1.0.12-ec6aa0.svg)](https://github.com/ziyuanlingo/openclaw-st-ultra-pure/releases/tag/v1.0.12)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![OpenClaw](https://img.shields.io/badge/OpenClaw-2026.12%2B-00b894.svg)](https://docs.openclaw.ai/providers/google-ai-ultra-plan)
 [![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero-brightgreen.svg)](./plugins/st-ultra-pure/index.mjs)
@@ -120,6 +120,8 @@ Google AI Ultra プランでは、OpenClaw 専用の**月次共有トークン�
 4. **`interceptAllOpenAiRequests` の適用範囲と `@D 0` 注入ロールのコツ**：
    - **方法 A（専用ポータブルキット）** では `interceptAllOpenAiRequests` が既定で `true`、**方法 B（既存 OpenClaw 共用環境）** の [`examples/openclaw.st-snippet.json`](./examples/openclaw.st-snippet.json) では `st-*` のみを対象とするよう `false` に設定されています。
    - *`@D 0` と疑似 Prefill の補足*：OpenClaw の `/v1/chat/completions` 入口はすべての `system` / `developer` メッセージを最上部の `systemInstruction` に集約し、最後の `user`（または `tool`）メッセージを末尾アンカーとします。末尾の近接効果（Recency Bias）を効かせたい `@D 0` 指示は SillyTavern 側の注入ロールを **`User`** に設定し、末尾で `assistant` 疑似 Prefill を使う場合は直後に極小の `user` エントリを置いてください。
+5. **長文コンテキスト＋ツール呼び出しタイムアウト対策＆SSE Keep-Alive（`v1.0.12+`）**：
+   - OpenClaw は既定でクラウド LLM に `120s` の初回イベント／アイドルタイムアウトを適用し、`tool_calls` 完了まで SSE チャンクをバッファリングします。`v1.0.12+` では生成設定とスニペットに `models.providers.google.timeoutSeconds: 1800`（30分）を既定で設定し、プラグイン側で待機中の `text/event-stream` 応答へ `15` 秒ごとに `: keep-alive` コメントを送出（`sseKeepAliveSeconds` で変更可能、`0` で無効化）しつつソケットアイドルタイムアウトを解除します。
 
 ---
 
