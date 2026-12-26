@@ -82,6 +82,62 @@ export function shouldRollbackHigherVersion(answer) {
   return s === 'y' || s === 'yes';
 }
 
+export function decideOpenClawInstallAction({
+  hasEntry,
+  installedVer = '',
+  expectedVer = extractExpectedOpenClawVersion(VERIFIED_OPENCLAW_SPEC),
+  latest = false,
+  isInteractive = false,
+  rollbackAnswer = '',
+} = {}) {
+  if (!hasEntry || latest) {
+    return { action: 'install', reason: latest ? 'latest-requested' : 'missing-install' };
+  }
+  if (!expectedVer || installedVer === expectedVer) {
+    return { action: 'keep', reason: 'matched-baseline' };
+  }
+  const cmp = compareOpenClawVersions(installedVer, expectedVer);
+  if (cmp > 0) {
+    if (isInteractive) {
+      return shouldRollbackHigherVersion(rollbackAnswer)
+        ? { action: 'install', reason: 'user-confirmed-rollback' }
+        : { action: 'keep', reason: 'user-kept-newer' };
+    }
+    // Non-interactive (`-y`) preserves a user's intentionally newer installation instead of silently downgrading.
+    return { action: 'keep', reason: 'non-interactive-kept-newer' };
+  }
+  return { action: 'install', reason: Number.isNaN(cmp) ? 'unparseable-version' : 'older-than-baseline' };
+}
+
+export function atomicWriteFileSync(targetPath, content, options = {}) {
+  const encoding = typeof options === 'string' ? options : options.encoding ?? 'utf8';
+  const mode = typeof options === 'object' && options !== null ? options.mode : undefined;
+  const dir = path.dirname(targetPath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = path.join(
+    dir,
+    `.${path.basename(targetPath)}.tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`
+  );
+  try {
+    fs.writeFileSync(tmpPath, content, mode !== undefined ? { encoding, mode } : { encoding });
+    if (!IS_WIN && mode !== undefined) {
+      try {
+        fs.chmodSync(tmpPath, mode);
+      } catch {
+        /* ignore */
+      }
+    }
+    fs.renameSync(tmpPath, targetPath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      /* ignore */
+    }
+    throw err;
+  }
+}
+
 export function readInstalledOpenClawVersion(appDir) {
   try {
     const ocPkgPath = path.join(appDir, 'node_modules', 'openclaw', 'package.json');
@@ -369,7 +425,7 @@ export function ensureOpenClawPostinstall(appDir, nodeExecPath = process.execPat
 
 const I18N = {
   en: {
-    banner: 'OpenClaw x SillyTavern (Google AI Ultra) — Zero-Overhead Setup Wizard (v1.0.12)',
+    banner: 'OpenClaw x SillyTavern (Google AI Ultra) — Zero-Overhead Setup Wizard (v1.0.13)',
     askProxy: 'Outbound HTTP proxy URL (press Enter for default, or type "none" for direct connection)',
     invalidProxy:
       'Invalid proxy URL. Use http://127.0.0.1:7890, http://127.0.0.1:10809, [::1]:7890, or "none" (socks5:// is not supported by OpenClaw).',
@@ -394,7 +450,7 @@ const I18N = {
     modelHint: '   - Click Connect and pick any openclaw/st-gemini-* model + thinking tier from the dropdown!',
   },
   ja: {
-    banner: 'OpenClaw x SillyTavern (Google AI Ultra) — ゼロオーバーヘッド自動構築ウィザード (v1.0.12)',
+    banner: 'OpenClaw x SillyTavern (Google AI Ultra) — ゼロオーバーヘッド自動構築ウィザード (v1.0.13)',
     askProxy: '外部接続用 HTTP プロキシ URL（Enter で既定値、直接接続する場合は "none" と入力）',
     invalidProxy:
       '無効なプロキシ URL です。http://127.0.0.1:7890、http://127.0.0.1:10809、[::1]:7890、または "none" を入力してください（socks5:// は非対応）。',
@@ -419,7 +475,7 @@ const I18N = {
     modelHint: '   - Connect を押すと、モデル一覧から openclaw/st-gemini-*（思考レベル別）をそのまま選択できます！',
   },
   zh: {
-    banner: 'OpenClaw x SillyTavern (Google AI Ultra) — 酒馆零底座透明反代一键部署向导 (v1.0.12)',
+    banner: 'OpenClaw x SillyTavern (Google AI Ultra) — 酒馆零底座透明反代一键部署向导 (v1.0.13)',
     askProxy: '外网 HTTP 代理地址（直接回车使用默认值；海外直连无需代理请输入 "none"）',
     invalidProxy:
       '代理地址格式无效：请填写 http://127.0.0.1:7890、http://127.0.0.1:10809、[::1]:7890 或 "none"（OpenClaw 仅支持 HTTP/HTTPS 代理，v2rayN 请填 HTTP 端口如 10809）。',
@@ -539,6 +595,7 @@ function probeLocalPort(port, timeoutMs = 250) {
       resolve(ok);
     };
     socket.setTimeout(timeoutMs);
+    socket.unref?.();
     socket.once('connect', () => finish(true));
     socket.once('timeout', () => finish(false));
     socket.once('error', () => finish(false));
@@ -920,12 +977,13 @@ export function writeLauncherScripts({ baseDir, port, lang = 'en', platform = pr
   const safePort = parseListenPort(port, 18789);
   const stateDir = path.join(baseDir, 'state');
   fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
-  fs.writeFileSync(path.join(stateDir, '.ui-lang'), `${lang}\n`, { encoding: 'utf8', mode: 0o600 });
+  atomicWriteFileSync(path.join(stateDir, '.ui-lang'), `${lang}\n`, { encoding: 'utf8', mode: 0o600 });
 
   if (platform === 'win32') {
     const buildWinCmd = (mode, pauseAfter = true, customTitle = '') => {
       const lines = [
         '@echo off',
+        'setlocal',
         'chcp 65001 >nul',
         ...(customTitle ? [`title ${customTitle}`] : []),
         'if exist "%~dp0runtime\\node\\node.exe" goto :portable',
@@ -936,21 +994,24 @@ export function writeLauncherScripts({ baseDir, port, lang = 'en', platform = pr
         `"%~dp0runtime\\node\\node.exe" "%~dp0scripts\\launcher.mjs" ${mode} %*`,
         'set "OC_EXIT=%ERRORLEVEL%"',
         ':done',
-        ...(pauseAfter ? ['echo.', 'pause'] : []),
-        'exit /b %OC_EXIT%',
+        ...(pauseAfter
+          ? ['if defined CI goto :quit', 'if defined OPENCLAW_NO_PAUSE goto :quit', 'echo.', 'pause']
+          : []),
+        ':quit',
+        'endlocal & exit /b %OC_EXIT%',
         '',
       ];
       return lines.join('\r\n');
     };
 
-    fs.writeFileSync(path.join(baseDir, '1_Login_Google_Ultra.cmd'), buildWinCmd('login', true), 'ascii');
-    fs.writeFileSync(
+    atomicWriteFileSync(path.join(baseDir, '1_Login_Google_Ultra.cmd'), buildWinCmd('login', true), 'ascii');
+    atomicWriteFileSync(
       path.join(baseDir, '2_Start_ST_Gateway.cmd'),
       buildWinCmd('gateway', true, `OpenClaw ST Pure Gateway 127.0.0.1:${safePort}`),
       'ascii'
     );
-    fs.writeFileSync(path.join(baseDir, '3_Open_Control_UI.cmd'), buildWinCmd('dashboard', true), 'ascii');
-    fs.writeFileSync(path.join(baseDir, '4_OpenClaw_CLI.cmd'), buildWinCmd('cli', false), 'ascii');
+    atomicWriteFileSync(path.join(baseDir, '3_Open_Control_UI.cmd'), buildWinCmd('dashboard', true), 'ascii');
+    atomicWriteFileSync(path.join(baseDir, '4_OpenClaw_CLI.cmd'), buildWinCmd('cli', false), 'ascii');
   } else {
     const buildPosixSh = mode =>
       [
@@ -971,7 +1032,7 @@ export function writeLauncherScripts({ baseDir, port, lang = 'en', platform = pr
       ['3_open_control_ui.sh', 'dashboard'],
       ['4_openclaw_cli.sh', 'cli'],
     ]) {
-      fs.writeFileSync(path.join(baseDir, name), buildPosixSh(mode), { encoding: 'utf8', mode: 0o755 });
+      atomicWriteFileSync(path.join(baseDir, name), buildPosixSh(mode), { encoding: 'utf8', mode: 0o755 });
     }
   }
 }
@@ -1115,42 +1176,59 @@ async function runInteractiveWizard() {
 
     const appPkgPath = path.join(appDir, 'package.json');
     if (!fs.existsSync(appPkgPath)) {
-      fs.writeFileSync(
+      atomicWriteFileSync(
         appPkgPath,
-        JSON.stringify({ name: 'openclaw-portable-app', private: true, version: '1.0.0' }, null, 2),
+        JSON.stringify({ name: 'openclaw-portable-app', private: true, version: '1.0.0' }, null, 2) + '\n',
         'utf8'
       );
     }
 
     if (!args.skipInstall) {
       const ocEntry = path.join(appDir, 'node_modules', 'openclaw', 'openclaw.mjs');
+      const hasEntry = fs.existsSync(ocEntry);
       const expectedVer = extractExpectedOpenClawVersion(VERIFIED_OPENCLAW_SPEC);
       const installedVer = readInstalledOpenClawVersion(appDir);
       const installEnv = buildSanitizedProxyEnv(process.env, proxyUrl);
 
-      let shouldInstall = !fs.existsSync(ocEntry) || args.latest;
-      if (!shouldInstall && expectedVer && installedVer !== expectedVer) {
-        const cmp = compareOpenClawVersions(installedVer, expectedVer);
-        if (cmp > 0 && rl) {
-          const rbAns = await rl.question(`\n[?] ${t.askRollback(installedVer, expectedVer)}`);
-          shouldInstall = shouldRollbackHigherVersion(rbAns);
-          if (!shouldInstall) {
-            console.log(`[*] ${t.keepNewerVer(installedVer)}`);
-          }
-        } else {
-          shouldInstall = true;
-        }
+      let rollbackAnswer = '';
+      const cmp = hasEntry && expectedVer ? compareOpenClawVersions(installedVer, expectedVer) : Number.NaN;
+      if (hasEntry && !args.latest && cmp > 0 && rl) {
+        rollbackAnswer = await rl.question(`\n[?] ${t.askRollback(installedVer, expectedVer)}`);
+      }
+      const decision = decideOpenClawInstallAction({
+        hasEntry,
+        installedVer,
+        expectedVer,
+        latest: args.latest,
+        isInteractive: Boolean(rl),
+        rollbackAnswer,
+      });
+
+      if (decision.action === 'keep' && (decision.reason === 'user-kept-newer' || decision.reason === 'non-interactive-kept-newer')) {
+        console.log(`[*] ${t.keepNewerVer(installedVer)}`);
       }
 
-      if (shouldInstall) {
+      if (decision.action === 'install') {
         const pkgSpec = args.latest ? 'openclaw@latest' : VERIFIED_OPENCLAW_SPEC;
         console.log(`\n[*] ${t.installing}`);
-        const res = runBundledNpm(['install', pkgSpec, '--no-audit', '--no-fund'], {
-          cwd: appDir,
-          env: installEnv,
-          nodeExecPath: process.execPath,
-          stdio: 'inherit',
-        });
+        const res = runBundledNpm(
+          [
+            'install',
+            pkgSpec,
+            '--no-audit',
+            '--no-fund',
+            '--fetch-retries=3',
+            '--fetch-retry-mintimeout=2000',
+            '--fetch-retry-maxtimeout=15000',
+            '--fetch-timeout=60000',
+          ],
+          {
+            cwd: appDir,
+            env: installEnv,
+            nodeExecPath: process.execPath,
+            stdio: 'inherit',
+          }
+        );
         if (res.error) throw res.error;
         if (res.status !== 0) {
           throw new Error(`npm install ${pkgSpec} exited with status ${res.status}`);
@@ -1172,14 +1250,7 @@ async function runInteractiveWizard() {
       existingPluginConfig: existingCfg?.plugins?.entries?.['st-ultra-pure']?.config,
     });
     const outCfgPath = path.join(stateDir, 'openclaw.json');
-    fs.writeFileSync(outCfgPath, JSON.stringify(cfg, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
-    if (!IS_WIN) {
-      try {
-        fs.chmodSync(outCfgPath, 0o600);
-      } catch {
-        /* ignore */
-      }
-    }
+    atomicWriteFileSync(outCfgPath, JSON.stringify(cfg, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
     writeLauncherScripts({ baseDir, port, lang });
 
     console.log('\n============================================================================');

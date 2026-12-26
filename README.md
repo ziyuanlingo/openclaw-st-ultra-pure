@@ -4,7 +4,7 @@
 
 **Zero-Overhead SillyTavern (OpenAI-Compatible) Passthrough Plugin & One-Click Portable Gateway Kit for OpenClaw (`Google AI Ultra Plan`)**
 
-[![Version](https://img.shields.io/badge/Version-v1.0.12-ec6aa0.svg)](https://github.com/ziyuanlingo/openclaw-st-ultra-pure/releases/tag/v1.0.12)
+[![Version](https://img.shields.io/badge/Version-v1.0.13-ec6aa0.svg)](https://github.com/ziyuanlingo/openclaw-st-ultra-pure/releases/tag/v1.0.13)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![OpenClaw](https://img.shields.io/badge/OpenClaw-2026.12%2B-00b894.svg)](https://docs.openclaw.ai/providers/google-ai-ultra-plan)
 [![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero-brightgreen.svg)](./plugins/st-ultra-pure/index.mjs)
@@ -107,7 +107,7 @@ If you already run a global `openclaw` installation:
 
 ## Preset Compatibility & Edge-Case Notes
 
-When pairing `st-ultra-pure` with complex SillyTavern presets, worldbooks, or tool-calling workflows, keep the following four architectural details in mind:
+When pairing `st-ultra-pure` with complex SillyTavern presets, worldbooks, or tool-calling workflows, keep the following five architectural details in mind:
 
 1. **`## Runtime` & `### Message Context` Tail Stripping + Fail-Safe Card Protection (`v1.0.4+`)**:
    - OpenClaw appends its own runtime metadata (`## Runtime` and `### Message Context`) to the end of the system prompt. `extractPureTavernSystemPrompt` matches OpenClaw's multi-line machine signatures (`Reasoning=...` / `Runtime: agent=...` / `openclaw.inbound_meta`) at the tail rather than naive heading strings—so custom worldbooks containing regular `## Runtime` or `### Message Context` headings are preserved intact. Furthermore, if a future OpenClaw release ever renames `## Conversation Context`, `v1.0.4+` falls back to stripping known OpenClaw preamble blocks while **preserving all remaining user prompt text intact** so character cards are never silently wiped.
@@ -121,8 +121,9 @@ When pairing `st-ultra-pure` with complex SillyTavern presets, worldbooks, or to
    - In **Method A (Standalone Portable Kit)**, `interceptAllOpenAiRequests` defaults to `true` so every `/v1/chat/completions` request is purified even if you select the default `openclaw` model ID in SillyTavern.
    - If you share a **single global OpenClaw Gateway (Method B)** with non-roleplay coding clients or personal assistants on `/v1/chat/completions`, set `"interceptAllOpenAiRequests": false` in `plugins.entries.st-ultra-pure.config` (already the default in [`examples/openclaw.st-snippet.json`](./examples/openclaw.st-snippet.json)) so zero-base stripping applies **exclusively** to `st-*` model IDs!
    - *`@D 0` & Pseudo-Prefill Tip*: OpenClaw's `/v1/chat/completions` ingress hoists all `system` / `developer` messages into top-level `systemInstruction` and anchors the conversation end on the final `user` (or `tool`) message. For in-chat `@D 0` director/status prompts that rely on strong tail recency bias, set their SillyTavern injection role to **`User`**; and if your preset uses an `assistant` pseudo-prefill near the end, keep a lightweight trailing `user` entry right after it.
-5. **Long-Context Tool-Call Timeout & SSE Keep-Alive (`v1.0.12+`)**:
+5. **Long-Context Tool-Call Timeout, Zero-Leak SSE Keep-Alive & Atomic Setup Hardening (`v1.0.12–v1.0.13`)**:
    - OpenClaw enforces a 120s default cloud LLM first-event/idle timeout and buffers `tool_calls` before emitting OpenAI SSE chunks. `v1.0.12+` sets `models.providers.google.timeoutSeconds: 1800` (30 min) natively in generated configs/snippets and enables idle `: keep-alive` SSE comments every `15` seconds (`sseKeepAliveSeconds`, set `0` to disable) while clearing socket idle timeouts on `text/event-stream` responses.
+   - `v1.0.13` further hardens SSE timer lifecycle cleanup across `res.end()`, client disconnects (`req.aborted` / `AbortSignal`), socket teardown, and dynamic disable/uninstall (`0` leaked timers), tightens envelope weekday timestamp matching (`Mon`–`Sun`) so RP log headers like `[Day 2077-10-23 09:42]` are preserved, protects `thoughtSignature` parts during Gemini/Interactions turn merging, supports multimodal adjacent-turn merging in Anthropic `/v1/messages`, and upgrades installer writes (`openclaw.json`, launchers) to atomic temp-file replacement with non-interactive version preservation and curl connect-timeout/retry guards.
 
 ---
 

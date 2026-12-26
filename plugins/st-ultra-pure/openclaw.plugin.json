@@ -2,7 +2,7 @@
   "id": "st-ultra-pure",
   "name": "SillyTavern Pure Passthrough",
   "description": "Strips OpenClaw's built-in ~15k-token agent base prompt, hidden toolSearch tools, and inbound metadata blocks across Google Interactions, Google Generative AI, OpenAI, and Anthropic transports while restoring native multi-turn SillyTavern history.",
-  "version": "1.0.12",
+  "version": "1.0.13",
   "categories": [
     "other"
   ],

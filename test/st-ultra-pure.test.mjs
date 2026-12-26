@@ -31,9 +31,11 @@ import {
   PORTABLE_KIT_ASSET_RELPATHS,
   VERIFIED_OPENCLAW_SPEC,
   assertSupportedNodeRuntime,
+  atomicWriteFileSync,
   buildOpenClawConfig,
   buildSanitizedProxyEnv,
   compareOpenClawVersions,
+  decideOpenClawInstallAction,
   extractExpectedOpenClawVersion,
   formatProxyForDisplay,
   generateRandomApiToken,
@@ -1455,7 +1457,7 @@ test('K-1..K-6: IPv6/auth proxy validation & password masking, ProxyConfigSchema
   const pluginManifest = JSON.parse(
     stripUtf8Bom(fs.readFileSync(path.join(REPO_ROOT, 'plugins', 'st-ultra-pure', 'openclaw.plugin.json'), 'utf8'))
   );
-  assert.equal(rootPkg.version, '1.0.12');
+  assert.equal(rootPkg.version, '1.0.13');
   assert.equal(pluginPkg.version, rootPkg.version);
   assert.equal(pluginManifest.version, rootPkg.version);
 
@@ -1788,28 +1790,52 @@ test('v1.0.11 fixes: Anthropic leading user alignment, --target-dir asset sync, 
 
   const extTarget = fs.mkdtempSync(path.join(os.tmpdir(), 'st-ext-target-'));
   try {
-    const cliRes = spawnSync(
-      process.execPath,
-      [
-        path.join(REPO_ROOT, 'scripts', 'setup.mjs'),
-        '-y',
-        '--skip-install',
-        '--lang',
-        'en',
-        '--proxy',
-        'none',
-        '--port',
-        '18988',
-        '--target-dir',
-        extTarget,
-      ],
-      { cwd: os.tmpdir(), encoding: 'utf8', shell: false }
-    );
-    assert.equal(cliRes.status, 0, `External --target-dir setup failed: ${cliRes.stderr || cliRes.stdout}`);
-    assert.ok(
-      cliRes.stdout.includes('redact before sharing screenshots'),
-      'Setup completion banner must warn users to redact API Key before sharing screenshots'
-    );
+    const portableNodeBin =
+      process.platform === 'win32'
+        ? path.join(REPO_ROOT, 'runtime', 'node', 'node.exe')
+        : path.join(REPO_ROOT, 'runtime', 'node', 'bin', 'node');
+    const compatNode = isSupportedNodeVersion(process.version)
+      ? process.execPath
+      : fs.existsSync(portableNodeBin)
+        ? portableNodeBin
+        : '';
+
+    if (compatNode) {
+      const cliRes = spawnSync(
+        compatNode,
+        [
+          path.join(REPO_ROOT, 'scripts', 'setup.mjs'),
+          '-y',
+          '--skip-install',
+          '--lang',
+          'en',
+          '--proxy',
+          'none',
+          '--port',
+          '18988',
+          '--target-dir',
+          extTarget,
+        ],
+        { cwd: os.tmpdir(), encoding: 'utf8', shell: false }
+      );
+      assert.equal(cliRes.status, 0, `External --target-dir setup failed: ${cliRes.stderr || cliRes.stdout}`);
+      assert.ok(
+        cliRes.stdout.includes('redact before sharing screenshots'),
+        'Setup completion banner must warn users to redact API Key before sharing screenshots'
+      );
+      const extCfg = loadLauncherConfig(path.join(extTarget, 'state', 'openclaw.json'));
+      assert.equal(extCfg.port, 18988);
+      assert.equal(extCfg.proxyUrl, '');
+    } else {
+      const syncRes = syncPortableAssetsToTargetDir(extTarget, REPO_ROOT);
+      assert.equal(syncRes.synced, true);
+      const builtExt = buildOpenClawConfig({ baseDir: extTarget, port: 18988, token: 'st-oc-exttest123', proxyUrl: 'none' });
+      atomicWriteFileSync(path.join(extTarget, 'state', 'openclaw.json'), JSON.stringify(builtExt, null, 2) + '\n', 'utf8');
+      writeLauncherScripts({ baseDir: extTarget, port: 18988, lang: 'en' });
+      const extCfg = loadLauncherConfig(path.join(extTarget, 'state', 'openclaw.json'));
+      assert.equal(extCfg.port, 18988);
+      assert.equal(extCfg.proxyUrl, '');
+    }
     for (const rel of PORTABLE_KIT_ASSET_RELPATHS) {
       assert.equal(
         fs.existsSync(path.join(extTarget, ...rel.split('/'))),
@@ -1817,9 +1843,6 @@ test('v1.0.11 fixes: Anthropic leading user alignment, --target-dir asset sync, 
         `External --target-dir must contain synced asset: ${rel}`
       );
     }
-    const extCfg = loadLauncherConfig(path.join(extTarget, 'state', 'openclaw.json'));
-    assert.equal(extCfg.port, 18988);
-    assert.equal(extCfg.proxyUrl, '');
   } finally {
     fs.rmSync(extTarget, { recursive: true, force: true });
   }
@@ -2008,4 +2031,450 @@ test('v1.0.12 fixes: Google timeoutSeconds 1800 default & idempotent SSE keep-al
     assert.equal(http.ServerResponse.prototype.flushHeaders, origFlushHeaders);
     assert.equal(http.ServerResponse.prototype.write, origWrite);
   }
+});
+
+test('v1.0.13 hardening: zero-leak SSE timer teardown on client disconnect/end/uninstall, protocol edge guards, atomic writes & ASCII/CRLF cmd safety', async () => {
+  // 1. Strict weekday-only envelope timestamp matching preserves RP log headers like [Day 2077-...] / [Log 2099-...]
+  assert.equal(
+    stripOpenClawInboundMeta('[Day 2077-10-23 09:42] Reactor online.'),
+    '[Day 2077-10-23 09:42] Reactor online.'
+  );
+  assert.equal(
+    stripOpenClawInboundMeta('[Log 2099-01-01 00:00 UTC] Entry #1'),
+    '[Log 2099-01-01 00:00 UTC] Entry #1'
+  );
+  assert.equal(
+    stripOpenClawInboundMeta('[Thu 2026-12-03 17:24 UTC] Actual user line'),
+    'Actual user line'
+  );
+
+  // 2. Leading envelope timestamp inside [Current message] never leaks literal "User: "
+  const packedWithCurrentTs = [
+    '[Chat messages since your last reply - for context]',
+    'User: Hello',
+    'Assistant: Hi!',
+    '',
+    '[Current message - respond to this]',
+    '[Thu 2026-12-03 17:24 UTC] User: Clean body',
+  ].join('\n');
+  assert.deepEqual(parsePackedHistoryTurns(packedWithCurrentTs), [
+    { role: 'user', text: 'Hello' },
+    { role: 'assistant', text: 'Hi!' },
+    { role: 'user', text: 'Clean body' },
+  ]);
+
+  // 3. Gemini thoughtSignature parts are NEVER merged/dropped when merging adjacent same-role turns
+  const gemSigMerged = unfoldPackedGeminiContents([
+    { role: 'user', parts: [{ text: 'Prompt' }] },
+    { role: 'model', parts: [{ text: 'Part 1', thoughtSignature: 'sig_keep_1' }] },
+    { role: 'model', parts: [{ text: 'Part 2' }] },
+  ]);
+  assert.equal(gemSigMerged[1].parts.length, 2);
+  assert.equal(gemSigMerged[1].parts[0].thoughtSignature, 'sig_keep_1');
+  assert.equal(gemSigMerged[1].parts[1].text, 'Part 2');
+  // Trailing model turn still uses single-space ' ' guard (NEVER '[Continue]')
+  assert.deepEqual(gemSigMerged[2], { role: 'user', parts: [{ text: ' ' }] });
+
+  // 4. Interactions empty signatureless thought step is dropped cleanly
+  const interCleaned = unfoldPackedInteractionsInput([
+    { type: 'user_input', content: [{ type: 'text', text: 'Hello' }] },
+    { type: 'thought', content: '' },
+    { type: 'model_output', content: [{ type: 'text', text: 'World' }] },
+  ]);
+  assert.deepEqual(interCleaned, [
+    { type: 'user_input', content: [{ type: 'text', text: 'Hello' }] },
+    { type: 'model_output', content: [{ type: 'text', text: 'World' }] },
+    { type: 'user_input', content: [{ type: 'text', text: ' ' }] },
+  ]);
+
+  // 5. Anthropic adjacent multimodal turns merge safely while keeping image reference identity & filtering empty thinking
+  const anthImg = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'AAAA' } };
+  const anthMerged = purifyAnthropicPayload({
+    model: 'claude-sonnet-4-5',
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: 'First look:' }, anthImg] },
+      { role: 'user', content: 'Second note' },
+      {
+        role: 'assistant',
+        content: [
+          { type: 'thinking', thinking: '' },
+          { type: 'text', text: 'Observed.' },
+        ],
+      },
+      { role: 'user', content: 'Thanks!' },
+    ],
+  });
+  assert.equal(anthMerged.nextPayload.messages.length, 3);
+  assert.equal(anthMerged.nextPayload.messages[0].content.length, 3);
+  assert.equal(anthMerged.nextPayload.messages[0].content[1], anthImg);
+  assert.deepEqual(anthMerged.nextPayload.messages[1].content, [{ type: 'text', text: 'Observed.' }]);
+
+  // 6. OpenAI Responses API pure user instructions containing "## Conversation Context" are NEVER truncated
+  const directUserInstructions = '## Persona\nName: Aria\n## Conversation Context\nKeep narrative cozy.';
+  const respDirect = unfoldPackedOpenAiResponsesInput(
+    {
+      model: 'gpt-5.4',
+      instructions: directUserInstructions,
+      input: [{ role: 'user', content: [{ type: 'input_text', text: 'Hi' }] }],
+    },
+    { customSystemPrompt: 'Prefix' }
+  );
+  assert.equal(respDirect.nextPayload.instructions, `Prefix\n\n${directUserInstructions}`);
+
+  // 7. Non-interactive (-y) version lock preserves intentionally newer OpenClaw installs & upgrades older ones
+  assert.deepEqual(
+    decideOpenClawInstallAction({
+      hasEntry: true,
+      installedVer: '2026.12.5',
+      expectedVer: '2026.12.1',
+      latest: false,
+      isInteractive: false,
+    }),
+    { action: 'keep', reason: 'non-interactive-kept-newer' }
+  );
+  assert.deepEqual(
+    decideOpenClawInstallAction({
+      hasEntry: true,
+      installedVer: '2026.11.0',
+      expectedVer: '2026.12.1',
+      latest: false,
+      isInteractive: false,
+    }),
+    { action: 'install', reason: 'older-than-baseline' }
+  );
+  assert.deepEqual(
+    decideOpenClawInstallAction({
+      hasEntry: true,
+      installedVer: '2026.12.5',
+      expectedVer: '2026.12.1',
+      latest: false,
+      isInteractive: true,
+      rollbackAnswer: 'y',
+    }),
+    { action: 'install', reason: 'user-confirmed-rollback' }
+  );
+
+  // 8. Atomic file write leaves 0 temp files behind & Windows setup.cmd + generated .cmd files are strict ASCII + CRLF + no multiline parens
+  const tmpAtomic = fs.mkdtempSync(path.join(os.tmpdir(), 'st-atomic-'));
+  try {
+    const cfgTarget = path.join(tmpAtomic, 'nested', 'openclaw.json');
+    atomicWriteFileSync(cfgTarget, '{"ok":true}\n', { encoding: 'utf8', mode: 0o600 });
+    assert.equal(fs.readFileSync(cfgTarget, 'utf8'), '{"ok":true}\n');
+    const leftovers = fs.readdirSync(path.dirname(cfgTarget)).filter(f => f.includes('.tmp-'));
+    assert.deepEqual(leftovers, []);
+
+    writeLauncherScripts({ baseDir: tmpAtomic, port: 18789, lang: 'zh', platform: 'win32' });
+    const allCmdPaths = [
+      path.join(REPO_ROOT, 'setup.cmd'),
+      path.join(tmpAtomic, '1_Login_Google_Ultra.cmd'),
+      path.join(tmpAtomic, '2_Start_ST_Gateway.cmd'),
+      path.join(tmpAtomic, '3_Open_Control_UI.cmd'),
+      path.join(tmpAtomic, '4_OpenClaw_CLI.cmd'),
+    ];
+    for (const cmdPath of allCmdPaths) {
+      const content = fs.readFileSync(cmdPath, 'utf8');
+      assert.equal(/^[\x00-\x7F]+$/.test(content), true, `${path.basename(cmdPath)} must be 100% pure 7-bit ASCII`);
+      assert.equal(content.replace(/\r\n/g, '').includes('\n'), false, `${path.basename(cmdPath)} must use strict CRLF`);
+      assert.equal(/\(\s*\r\n/.test(content), false, `${path.basename(cmdPath)} must not use multiline (...) blocks`);
+      assert.ok(content.includes('setlocal'), `${path.basename(cmdPath)} must isolate environment with setlocal`);
+    }
+    const gwCmd = fs.readFileSync(path.join(tmpAtomic, '2_Start_ST_Gateway.cmd'), 'utf8');
+    assert.ok(gwCmd.includes('if defined OPENCLAW_NO_PAUSE'), 'generated .cmd must honor OPENCLAW_NO_PAUSE');
+  } finally {
+    fs.rmSync(tmpAtomic, { recursive: true, force: true });
+  }
+
+  // 9. Bootstrap scripts enforce curl connect-timeout/retry-delay & cleanup traps
+  const bootPs1 = fs.readFileSync(path.join(REPO_ROOT, 'scripts', 'bootstrap.ps1'), 'utf8');
+  assert.ok(bootPs1.includes('--connect-timeout 20 --retry 3 --retry-delay 2'));
+  assert.ok(bootPs1.includes('} finally {'));
+  const setupSh = fs.readFileSync(path.join(REPO_ROOT, 'setup.sh'), 'utf8');
+  assert.ok(setupSh.includes('--connect-timeout 20 --retry 3 --retry-delay 2'));
+  assert.ok(setupSh.includes('trap cleanup_partial_bootstrap EXIT'));
+
+  // 10. SSE Keep-Alive 100% zero-leak timer teardown on client abort, normal end, mixed \n\r\n boundary, error status & uninstall
+  uninstallSseKeepAlivePatch();
+  const origEnd = http.ServerResponse.prototype.end;
+  try {
+    const patch = installSseKeepAlivePatch({ intervalMs: 35 });
+    let activeAbortRes = null;
+    const server = http.createServer((req, res) => {
+      if (req.url === '/sse-abort') {
+        activeAbortRes = res;
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.write('data: start\n\n');
+        return;
+      }
+      if (req.url === '/sse-mixed-eol') {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.write('data: mixed\n\r\n');
+        setTimeout(() => {
+          res.end('data: [DONE]\n\n');
+        }, 110);
+        return;
+      }
+      if (req.url === '/sse-err') {
+        res.writeHead(500, { 'Content-Type': 'text/event-stream' });
+        res.end('data: {"error":"upstream"}\n\n');
+        return;
+      }
+      if (req.method === 'HEAD') {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        res.end();
+        return;
+      }
+      res.writeHead(204, { 'Content-Type': 'text/event-stream' });
+      res.end();
+    });
+
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address();
+
+    try {
+      // a) Mixed \n\r\n boundary allows keep-alive heartbeat and cleans up cleanly on res.end()
+      const mixedBody = await new Promise((resolve, reject) => {
+        http
+          .get(`http://127.0.0.1:${port}/sse-mixed-eol`, res => {
+            let body = '';
+            res.setEncoding('utf8');
+            res.on('data', c => (body += c));
+            res.on('end', () => resolve(body));
+          })
+          .on('error', reject);
+      });
+      assert.ok(mixedBody.includes(': keep-alive\n\n'), `expected keep-alive after \\n\\r\\n, got: ${mixedBody}`);
+      assert.equal(patch.activeCleanups.size, 0, 'all SSE timers must be cleaned up immediately on res.end()');
+
+      // b) 500 error & HEAD & 204 never leak timers or attach keep-alive
+      await new Promise((resolve, reject) => {
+        http.get(`http://127.0.0.1:${port}/sse-err`, res => {
+          res.resume();
+          res.on('end', resolve);
+        }).on('error', reject);
+      });
+      await new Promise((resolve, reject) => {
+        const req = http.request({ host: '127.0.0.1', port, path: '/head', method: 'HEAD' }, res => {
+          res.resume();
+          res.on('end', resolve);
+        });
+        req.on('error', reject);
+        req.end();
+      });
+      assert.equal(patch.activeCleanups.size, 0);
+
+      // c) Abrupt client disconnect clears timer immediately without leaking!
+      await new Promise((resolve, reject) => {
+        const req = http.get(`http://127.0.0.1:${port}/sse-abort`, res => {
+          res.once('data', () => {
+            assert.equal(patch.activeCleanups.size, 1, 'active SSE response should hold 1 keep-alive timer');
+            req.destroy();
+          });
+        });
+        req.on('error', () => resolve());
+        req.on('close', () => resolve());
+      });
+      await new Promise(r => setTimeout(r, 80));
+      assert.equal(patch.activeCleanups.size, 0, 'abrupt client disconnect must clearInterval with 0 leaks');
+      if (activeAbortRes && !activeAbortRes.destroyed) activeAbortRes.destroy();
+
+      // d) uninstallSseKeepAlivePatch immediately drains activeCleanups even if stream is still open
+      let openReq = null;
+      await new Promise((resolve, reject) => {
+        openReq = http.get(`http://127.0.0.1:${port}/sse-abort`, res => {
+          res.once('data', () => resolve());
+        });
+        openReq.on('error', reject);
+      });
+      assert.equal(patch.activeCleanups.size, 1);
+      uninstallSseKeepAlivePatch();
+      assert.equal(patch.activeCleanups.size, 0, 'uninstallSseKeepAlivePatch must immediately clear all active timers');
+      openReq?.destroy();
+    } finally {
+      await new Promise(resolve => server.close(resolve));
+    }
+  } finally {
+    uninstallSseKeepAlivePatch();
+    assert.equal(http.ServerResponse.prototype.end, origEnd);
+  }
+});
+
+test('v1.0.13 Round-2 red-team regressions: end(chunk) re-entry zero-timer, explicit single-space prefill guard, leading-newline currentSection, empty-text thoughtSignature, Anthropic string system & thinking ordering, generic RPG heading safety', async () => {
+  // 1. SSE setHeader + res.end(chunk) must NOT re-enter patchedWriteHead -> attachSseKeepAlive or mutate socket.timeout
+  uninstallSseKeepAlivePatch();
+  try {
+    const patch = installSseKeepAlivePatch({ intervalMs: 40 });
+    let observedActiveDuringEnd = -1;
+    let observedSocketTimeoutAfterEnd = -1;
+    const server = http.createServer((req, res) => {
+      res.socket?.setTimeout(12345);
+      res.setHeader('Content-Type', 'text/event-stream');
+      res.end('data: single-shot\n\n');
+      observedActiveDuringEnd = patch.activeCleanups.size;
+      observedSocketTimeoutAfterEnd = res.socket?.timeout ?? -1;
+    });
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address();
+    try {
+      await new Promise((resolve, reject) => {
+        http.get(`http://127.0.0.1:${port}/oneshot`, res => {
+          res.resume();
+          res.on('end', resolve);
+        }).on('error', reject);
+      });
+      assert.equal(observedActiveDuringEnd, 0, 'res.end(chunk) must not transiently attach keep-alive timer');
+      assert.equal(observedSocketTimeoutAfterEnd, 12345, 'res.end(chunk) must not overwrite socket idle timeout');
+      assert.equal(patch.activeCleanups.size, 0);
+    } finally {
+      await new Promise(resolve => server.close(resolve));
+    }
+  } finally {
+    uninstallSseKeepAlivePatch();
+  }
+
+  // 2. Explicit SillyTavern single-space `' '` post-assistant pseudo-prefill guard survives across OpenAI, Anthropic & Responses
+  const oaPrefill = unfoldPackedOpenAiMessages([
+    { role: 'user', content: 'Describe the castle.' },
+    { role: 'assistant', content: 'The towering spires...' },
+    { role: 'user', content: ' ' },
+  ]);
+  assert.deepEqual(oaPrefill.cleanedMessages, [
+    { role: 'user', content: 'Describe the castle.' },
+    { role: 'assistant', content: 'The towering spires...' },
+    { role: 'user', content: ' ' },
+  ]);
+
+  const anthPrefill = purifyAnthropicPayload({
+    model: 'claude-sonnet-4-5',
+    messages: [
+      { role: 'user', content: 'Describe the castle.' },
+      { role: 'assistant', content: 'The towering spires...' },
+      { role: 'user', content: ' ' },
+    ],
+  });
+  assert.deepEqual(anthPrefill.nextPayload.messages, [
+    { role: 'user', content: 'Describe the castle.' },
+    { role: 'assistant', content: 'The towering spires...' },
+    { role: 'user', content: ' ' },
+  ]);
+
+  const respPrefill = unfoldPackedOpenAiResponsesInput({
+    model: 'gpt-5.4',
+    input: [
+      { role: 'user', content: [{ type: 'input_text', text: 'Describe the castle.' }] },
+      { role: 'assistant', content: [{ type: 'output_text', text: 'The towering spires...' }] },
+      { role: 'user', content: [{ type: 'input_text', text: ' ' }] },
+    ],
+  });
+  assert.deepEqual(respPrefill.nextPayload.input[2], {
+    role: 'user',
+    content: [{ type: 'input_text', text: ' ' }],
+  });
+
+  // 3. [Current message] with leading newlines / embedded runtime block never leaks "User: " or misclassifies "Assistant: "
+  const packedLeadingNlUser = [
+    '[Chat messages since your last reply - for context]',
+    'User: Turn 1',
+    'Assistant: Reply 1',
+    '',
+    '[Current message - respond to this]',
+    'OpenClaw runtime context:',
+    'clock=now',
+    'End OpenClaw runtime context.',
+    '',
+    '[Thu 2026-12-03 17:24 UTC] User: Clean body',
+  ].join('\n');
+  assert.deepEqual(parsePackedHistoryTurns(packedLeadingNlUser), [
+    { role: 'user', text: 'Turn 1' },
+    { role: 'assistant', text: 'Reply 1' },
+    { role: 'user', text: 'Clean body' },
+  ]);
+
+  const packedLeadingNlAssistant = [
+    '[Chat messages since your last reply - for context]',
+    'User: Start scene',
+    '',
+    '[Current message - respond to this]',
+    '',
+    'Assistant: Prefill text',
+  ].join('\n');
+  assert.deepEqual(parsePackedHistoryTurns(packedLeadingNlAssistant), [
+    { role: 'user', text: 'Start scene' },
+    { role: 'assistant', text: 'Prefill text' },
+  ]);
+
+  // 4. Gemini & Interactions Phase 1 preserve empty-text parts carrying opaque thoughtSignature / signature
+  const gemSigEmpty = unfoldPackedGeminiContents([
+    { role: 'user', parts: [{ text: 'Call tool' }] },
+    {
+      role: 'model',
+      parts: [
+        { text: '', thoughtSignature: 'sig_opaque_token_xyz' },
+        { functionCall: { name: 'roll', args: {} } },
+      ],
+    },
+    { role: 'user', parts: [{ functionResponse: { name: 'roll', response: { v: 20 } } }] },
+  ]);
+  assert.equal(gemSigEmpty[1].parts.length, 2);
+  assert.deepEqual(gemSigEmpty[1].parts[0], { text: '', thoughtSignature: 'sig_opaque_token_xyz' });
+
+  const interSigEmpty = unfoldPackedInteractionsInput([
+    { type: 'user_input', content: [{ type: 'text', text: 'Call tool' }] },
+    {
+      type: 'model_output',
+      content: [
+        { type: 'text', text: '', thought_signature: 'sig_inter_opaque_1' },
+        { type: 'text', text: 'Done.' },
+      ],
+    },
+  ]);
+  assert.equal(interSigEmpty[1].content.length, 2);
+  assert.deepEqual(interSigEmpty[1].content[0], { type: 'text', text: '', thought_signature: 'sig_inter_opaque_1' });
+
+  // 5. Anthropic string `system` AND generic RPG headings (`## Skills` / `## Safety` / `## Care`) before `## Conversation Context` are NEVER truncated!
+  const rpgCardPrompt = [
+    '## Persona',
+    'Name: Aria',
+    '## Skills',
+    '- Swordsmanship',
+    '## Safety',
+    'Never harm allies.',
+    '## Conversation Context',
+    'Tavern evening.',
+  ].join('\n');
+  const anthStrSys = purifyAnthropicPayload({
+    model: 'claude-sonnet-4-5',
+    system: rpgCardPrompt,
+    messages: [{ role: 'user', content: 'Hi' }],
+  });
+  assert.equal(anthStrSys.nextPayload.system, rpgCardPrompt);
+
+  const respRpgSys = unfoldPackedOpenAiResponsesInput({
+    model: 'gpt-5.4',
+    instructions: rpgCardPrompt,
+    input: [{ role: 'user', content: [{ type: 'input_text', text: 'Hi' }] }],
+  });
+  assert.equal(respRpgSys.nextPayload.instructions, rpgCardPrompt);
+
+  // 6. Anthropic adjacent assistant multimodal merge keeps all thinking blocks strictly before non-thinking blocks
+  const think1 = { type: 'thinking', thinking: 'Thought A', signature: 'sigA' };
+  const think2 = { type: 'thinking', thinking: 'Thought B', signature: 'sigB' };
+  const anthThinkMerged = purifyAnthropicPayload({
+    model: 'claude-sonnet-4-5',
+    messages: [
+      { role: 'user', content: 'Plan' },
+      { role: 'assistant', content: [think1, { type: 'text', text: 'Part A' }] },
+      { role: 'assistant', content: [think2, { type: 'text', text: 'Part B' }] },
+      { role: 'user', content: 'Continue' },
+    ],
+  });
+  assert.deepEqual(anthThinkMerged.nextPayload.messages[1].content, [
+    think1,
+    think2,
+    { type: 'text', text: 'Part A\n\nPart B' },
+  ]);
+
+  // 7. setup.sh avoids early awk `exit` under pipefail to prevent curl SIGPIPE(141)
+  const setupSh = fs.readFileSync(path.join(REPO_ROOT, 'setup.sh'), 'utf8');
+  assert.equal(setupSh.includes('{ print tolower($1); exit }'), false);
+  assert.ok(setupSh.includes('END { if (found) print res }'));
 });

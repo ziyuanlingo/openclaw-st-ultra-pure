@@ -82,15 +82,19 @@ if [[ -z "$SELECTED_NODE" ]]; then
   DOWNLOAD_URL="https://nodejs.org/dist/${TARGET_NODE_VER}/${ARCHIVE_NAME}"
   SHASUMS_URL="https://nodejs.org/dist/${TARGET_NODE_VER}/SHASUMS256.txt"
   ARCHIVE_PATH="$REPO_ROOT/runtime/$ARCHIVE_NAME"
+  EXTRACT_TMP="$REPO_ROOT/runtime/_extract_tmp"
   mkdir -p "$REPO_ROOT/runtime"
+  cleanup_partial_bootstrap() {
+    rm -rf "$EXTRACT_TMP" "$ARCHIVE_PATH"
+  }
+  trap cleanup_partial_bootstrap EXIT
   echo "[Bootstrap] OpenClaw requires Node.js >=24.16.0 <25 || >=26.1.0."
   echo "[Bootstrap] Downloading portable Node.js ${TARGET_NODE_VER} (${OS_TAG}-${ARCH_TAG}) into ./runtime/node ..."
-  curl -fL --retry 3 ${CURL_PROXY_ARGS[@]+"${CURL_PROXY_ARGS[@]}"} -o "$ARCHIVE_PATH" "$DOWNLOAD_URL"
+  curl -fL --connect-timeout 20 --retry 3 --retry-delay 2 ${CURL_PROXY_ARGS[@]+"${CURL_PROXY_ARGS[@]}"} -o "$ARCHIVE_PATH" "$DOWNLOAD_URL"
 
   echo "[Bootstrap] Verifying official Node.js SHA-256 checksum ..."
-  EXPECTED_SHA="$(curl -fsSL --retry 3 ${CURL_PROXY_ARGS[@]+"${CURL_PROXY_ARGS[@]}"} "$SHASUMS_URL" | awk -v f="$ARCHIVE_NAME" '$2 == f || $2 == ("*" f) { print tolower($1); exit }')"
+  EXPECTED_SHA="$(curl -fsSL --connect-timeout 20 --retry 3 --retry-delay 2 ${CURL_PROXY_ARGS[@]+"${CURL_PROXY_ARGS[@]}"} "$SHASUMS_URL" | awk -v f="$ARCHIVE_NAME" '$2 == f || $2 == ("*" f) { if (!found) { res = tolower($1); found = 1 } } END { if (found) print res }')"
   if [[ -z "$EXPECTED_SHA" ]]; then
-    rm -f "$ARCHIVE_PATH"
     echo "[Bootstrap] ERROR: Could not locate official SHA-256 entry for ${ARCHIVE_NAME} in ${SHASUMS_URL}." >&2
     exit 1
   fi
@@ -99,22 +103,21 @@ if [[ -z "$SELECTED_NODE" ]]; then
   elif command -v shasum >/dev/null 2>&1; then
     ACTUAL_SHA="$(shasum -a 256 "$ARCHIVE_PATH" | awk '{print tolower($1)}')"
   else
-    rm -f "$ARCHIVE_PATH"
     echo "[Bootstrap] ERROR: Neither sha256sum nor shasum is available to verify Node.js archive integrity." >&2
     exit 1
   fi
   if [[ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]]; then
-    rm -f "$ARCHIVE_PATH"
     echo "[Bootstrap] ERROR: SHA-256 mismatch for ${ARCHIVE_NAME}! Expected ${EXPECTED_SHA}, got ${ACTUAL_SHA}." >&2
     exit 1
   fi
   echo "[Bootstrap] SHA-256 verified OK (${ACTUAL_SHA})."
 
-  rm -rf "$PORTABLE_NODE_DIR" "$REPO_ROOT/runtime/_extract_tmp"
-  mkdir -p "$REPO_ROOT/runtime/_extract_tmp"
-  tar -xzf "$ARCHIVE_PATH" -C "$REPO_ROOT/runtime/_extract_tmp"
-  mv "$REPO_ROOT/runtime/_extract_tmp/node-${TARGET_NODE_VER}-${OS_TAG}-${ARCH_TAG}" "$PORTABLE_NODE_DIR"
-  rm -rf "$REPO_ROOT/runtime/_extract_tmp" "$ARCHIVE_PATH"
+  rm -rf "$PORTABLE_NODE_DIR" "$EXTRACT_TMP"
+  mkdir -p "$EXTRACT_TMP"
+  tar -xzf "$ARCHIVE_PATH" -C "$EXTRACT_TMP"
+  mv "$EXTRACT_TMP/node-${TARGET_NODE_VER}-${OS_TAG}-${ARCH_TAG}" "$PORTABLE_NODE_DIR"
+  cleanup_partial_bootstrap
+  trap - EXIT
   SELECTED_NODE="$PORTABLE_NODE_BIN"
   echo "[Bootstrap] Portable Node.js ready: $("$SELECTED_NODE" -v)"
 fi

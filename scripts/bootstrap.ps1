@@ -43,7 +43,11 @@ function Resolve-BootstrapProxy([object[]]$CliArgs) {
     return $cliProxy
   }
   $envP = ($env:HTTPS_PROXY, $env:HTTP_PROXY | Where-Object { $_ -and $_ -notmatch '^socks' } | Select-Object -First 1)
-  if ($envP) { return ([string]$envP).Trim() }
+  if ($envP) {
+    $envStr = ([string]$envP).Trim()
+    if ($envStr -notmatch '^[a-zA-Z][a-zA-Z0-9+.-]*://') { return "http://$envStr" }
+    return $envStr
+  }
   return ''
 }
 
@@ -79,59 +83,59 @@ if (-not $SelectedNode) {
     $curlProxyArgs = @('--proxy', $bootProxy)
   }
 
-  Write-Host '[Bootstrap] OpenClaw requires Node.js >=24.16.0 <25 || >=26.1.0.' -ForegroundColor Cyan
-  Write-Host "[Bootstrap] Downloading portable Node.js $TargetNodeVersion ($arch) into ./runtime/node ..." -ForegroundColor Cyan
-  & curl.exe -fL --retry 3 @curlProxyArgs -o $zipPath $url
-  if ($LASTEXITCODE -ne 0) {
-    throw "Failed to download portable Node.js from $url"
-  }
-
-  Write-Host '[Bootstrap] Verifying official Node.js SHA-256 checksum ...' -ForegroundColor Cyan
-  & curl.exe -fsSL --retry 3 @curlProxyArgs -o $shaFile $shaUrl
-  if ($LASTEXITCODE -ne 0 -or -not [System.IO.File]::Exists($shaFile)) {
-    if ([System.IO.File]::Exists($zipPath)) { [System.IO.File]::Delete($zipPath) }
-    throw "Failed to download official checksum file from $shaUrl"
-  }
-  $expectedHash = $null
-  foreach ($line in [System.IO.File]::ReadAllLines($shaFile, [System.Text.Encoding]::UTF8)) {
-    if ($line -match '^([0-9a-fA-F]{64})\s+\*?(\S+)$' -and $Matches[2] -eq $zipName) {
-      $expectedHash = $Matches[1].ToLowerInvariant()
-      break
-    }
-  }
-  if ([System.IO.File]::Exists($shaFile)) { [System.IO.File]::Delete($shaFile) }
-  if (-not $expectedHash) {
-    if ([System.IO.File]::Exists($zipPath)) { [System.IO.File]::Delete($zipPath) }
-    throw "Could not find official SHA-256 entry for $zipName in $shaUrl"
-  }
-  $sha256 = [System.Security.Cryptography.SHA256]::Create()
-  try {
-    $stream = [System.IO.File]::OpenRead($zipPath)
-    try {
-      $actualHash = ([System.BitConverter]::ToString($sha256.ComputeHash($stream))).Replace('-', '').ToLowerInvariant()
-    } finally {
-      $stream.Dispose()
-    }
-  } finally {
-    $sha256.Dispose()
-  }
-  if ($actualHash -ne $expectedHash) {
-    if ([System.IO.File]::Exists($zipPath)) { [System.IO.File]::Delete($zipPath) }
-    throw "SHA-256 verification failed for $zipName! Expected $expectedHash, got $actualHash"
-  }
-  Write-Host "[Bootstrap] SHA-256 verified OK ($actualHash)." -ForegroundColor Green
-
-  Add-Type -AssemblyName System.IO.Compression.FileSystem
   $extractTmp = [System.IO.Path]::Combine($runtimeBase, '_extract_tmp')
-  if ([System.IO.Directory]::Exists($extractTmp)) { [System.IO.Directory]::Delete($extractTmp, $true) }
-  [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $extractTmp)
-  $innerFolder = [System.IO.Path]::Combine($extractTmp, "node-$TargetNodeVersion-win-$arch")
-  if ([System.IO.Directory]::Exists($PortableNodeDir)) { [System.IO.Directory]::Delete($PortableNodeDir, $true) }
-  [System.IO.Directory]::Move($innerFolder, $PortableNodeDir)
-  if ([System.IO.Directory]::Exists($extractTmp)) { [System.IO.Directory]::Delete($extractTmp, $true) }
-  if ([System.IO.File]::Exists($zipPath)) { [System.IO.File]::Delete($zipPath) }
-  $SelectedNode = $PortableNodeExe
-  Write-Host "[Bootstrap] Portable Node.js ready: $(& $SelectedNode -v)" -ForegroundColor Green
+  try {
+    Write-Host '[Bootstrap] OpenClaw requires Node.js >=24.16.0 <25 || >=26.1.0.' -ForegroundColor Cyan
+    Write-Host "[Bootstrap] Downloading portable Node.js $TargetNodeVersion ($arch) into ./runtime/node ..." -ForegroundColor Cyan
+    & curl.exe -fL --connect-timeout 20 --retry 3 --retry-delay 2 @curlProxyArgs -o $zipPath $url
+    if ($LASTEXITCODE -ne 0) {
+      throw "Failed to download portable Node.js from $url"
+    }
+
+    Write-Host '[Bootstrap] Verifying official Node.js SHA-256 checksum ...' -ForegroundColor Cyan
+    & curl.exe -fsSL --connect-timeout 20 --retry 3 --retry-delay 2 @curlProxyArgs -o $shaFile $shaUrl
+    if ($LASTEXITCODE -ne 0 -or -not [System.IO.File]::Exists($shaFile)) {
+      throw "Failed to download official checksum file from $shaUrl"
+    }
+    $expectedHash = $null
+    foreach ($line in [System.IO.File]::ReadAllLines($shaFile, [System.Text.Encoding]::UTF8)) {
+      if ($line -match '^([0-9a-fA-F]{64})\s+\*?(\S+)$' -and $Matches[2] -eq $zipName) {
+        $expectedHash = $Matches[1].ToLowerInvariant()
+        break
+      }
+    }
+    if (-not $expectedHash) {
+      throw "Could not find official SHA-256 entry for $zipName in $shaUrl"
+    }
+    $sha256 = [System.Security.Cryptography.SHA256]::Create()
+    try {
+      $stream = [System.IO.File]::OpenRead($zipPath)
+      try {
+        $actualHash = ([System.BitConverter]::ToString($sha256.ComputeHash($stream))).Replace('-', '').ToLowerInvariant()
+      } finally {
+        $stream.Dispose()
+      }
+    } finally {
+      $sha256.Dispose()
+    }
+    if ($actualHash -ne $expectedHash) {
+      throw "SHA-256 verification failed for $zipName! Expected $expectedHash, got $actualHash"
+    }
+    Write-Host "[Bootstrap] SHA-256 verified OK ($actualHash)." -ForegroundColor Green
+
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    if ([System.IO.Directory]::Exists($extractTmp)) { [System.IO.Directory]::Delete($extractTmp, $true) }
+    [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $extractTmp)
+    $innerFolder = [System.IO.Path]::Combine($extractTmp, "node-$TargetNodeVersion-win-$arch")
+    if ([System.IO.Directory]::Exists($PortableNodeDir)) { [System.IO.Directory]::Delete($PortableNodeDir, $true) }
+    [System.IO.Directory]::Move($innerFolder, $PortableNodeDir)
+    $SelectedNode = $PortableNodeExe
+    Write-Host "[Bootstrap] Portable Node.js ready: $(& $SelectedNode -v)" -ForegroundColor Green
+  } finally {
+    if ([System.IO.Directory]::Exists($extractTmp)) { [System.IO.Directory]::Delete($extractTmp, $true) }
+    if ([System.IO.File]::Exists($shaFile)) { [System.IO.File]::Delete($shaFile) }
+    if ([System.IO.File]::Exists($zipPath)) { [System.IO.File]::Delete($zipPath) }
+  }
 }
 
 $nodeDir = [System.IO.Path]::GetDirectoryName($SelectedNode)

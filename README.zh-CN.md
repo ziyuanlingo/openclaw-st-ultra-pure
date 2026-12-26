@@ -4,7 +4,7 @@
 
 **专为酒馆（SillyTavern）打造的 OpenClaw（Google AI Ultra 订阅计划）零底座透明直通插件与跨平台一键便携部署套件**
 
-[![Version](https://img.shields.io/badge/Version-v1.0.12-ec6aa0.svg)](https://github.com/ziyuanlingo/openclaw-st-ultra-pure/releases/tag/v1.0.12)
+[![Version](https://img.shields.io/badge/Version-v1.0.13-ec6aa0.svg)](https://github.com/ziyuanlingo/openclaw-st-ultra-pure/releases/tag/v1.0.13)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![OpenClaw](https://img.shields.io/badge/OpenClaw-2026.12%2B-00b894.svg)](https://docs.openclaw.ai/providers/google-ai-ultra-plan)
 [![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero-brightgreen.svg)](./plugins/st-ultra-pure/index.mjs)
@@ -28,7 +28,7 @@ OpenClaw 官方现已支持直接登录 **Google AI Ultra** 订阅账号（`open
 
 ## 核心技术特性（真正的 0 字节底座残留）
 
-1. **第一阶段（显式 `group:*` 内置工具组屏蔽 + 关闭 `toolSearch`/`codeMode` · 100% 兼容酒馆工具调用抗截断）**：不使用会误杀客户端工具的通配符 `"*"` 或 `toolsAllow: []`，而是精准屏蔽全部 12 个 OpenClaw 内置工具组。平时纯文本聊天时发往上游为 **0 工具（`hasTools: false`）**；**而当您在酒馆开启「工具调用抗截断 / 函数调用预设」或酒馆扩展插件发送自定义 `tools` 与 `tool_choice` 时，酒馆自身的工具定义会 100% 原封不动透传给 Gemini 并原样流式返回 `tool_calls`，完全不受影响！**
+1. **第一阶段（显式 `group:*` 内置工具组屏蔽 + 关闭 `toolSearch`/`codeMode` · 100% 兼容酒馆工具调用抗截断）**：不使用会误杀客户端工具的通配符 `"*"` 或 `toolsAllow: []`，而是精准屏蔽全部 13 个 OpenClaw 内置工具组。平时纯文本聊天时发往上游为 **0 工具（`hasTools: false`）**；**而当您在酒馆开启「工具调用抗截断 / 函数调用预设」或酒馆扩展插件发送自定义 `tools` 与 `tool_choice` 时，酒馆自身的工具定义会 100% 原封不动透传给 Gemini 并原样流式返回 `tool_calls`，完全不受影响！**
 2. **第二阶段（`before_model_request` 终末请求重写）**：同时全覆盖 Google AI Ultra 订阅默认走的全新 **Google Interactions API**（`/v1beta/interactions:createPerUserQuota`，`input` + `system_instruction` 结构）、传统 `google-generative-ai` / Vertex（`contents` + `systemInstruction`）、OpenAI Chat Completions / Responses API 以及 Anthropic Messages（无损保留 Claude Code OAuth 计费头）传输层：
    - **0 字节底座直通**：自动清除 `<!-- openclaw:attempt:STABLE/DYNAMIC -->` 缓存分界注释，仅将 `## Conversation Context` 中属于酒馆自身的 `system` / `developer` 提示词无损提取进 `system_instruction`，将 7,000+ 字符的 OpenClaw 框架底座 100% 剥离清零（当酒馆未发 `system` 消息时直接删除该字段，做到真正的 **0 字节绝对透明直通**）。
    - **彻底铲除 `OpenClaw runtime context` 与 `⟦openclaw:ctx⟧` 时间块**：精准剔除追加在 `input[1]` 末尾的 `OpenClaw runtime context: ... End OpenClaw runtime context.` 现代日期块、`⟦openclaw:ctx⟧` JSON 与句首时间戳前缀，杜绝古风/奇幻卡时代穿帮并避免卡死多轮展开。
@@ -107,7 +107,7 @@ Google AI Ultra 计划在 OpenClaw 中提供**专用的月度共享 Token 额度
 
 ## 复杂酒馆预设兼容性与边界注意事项
 
-在实际搭配复杂酒馆（SillyTavern）破限预设、世界书或工具调用预设时，有以下 4 个底层边界细节值得留意：
+在实际搭配复杂酒馆（SillyTavern）破限预设、世界书或工具调用预设时，有以下 5 个底层边界细节值得留意：
 
 1. **世界书/预设中的 `## Runtime` 标题与防静默吞卡保护（Fail-Safe `v1.0.4+`）**：
    - `extractPureTavernSystemPrompt` 仅匹配尾部的 OpenClaw 多行机器签名（`Reasoning=...`、`Runtime: agent=...`、`openclaw.inbound_meta` 的最后一次出现），因此酒馆预设或世界书中包含普通的 `## Runtime` / `### Message Context` 标题绝不会发生误截断。此外，`v1.0.4+` 新增了 **Fail-Safe 防吞卡状态机**：即便未来新版 OpenClaw 修改了 `## Conversation Context` 标题名称，插件也会在剥离已知内置底座后 **100% 原样保留剩余的角色卡与世界书文本**，绝不会发生人设被静默清空的情况。
@@ -120,8 +120,9 @@ Google AI Ultra 计划在 OpenClaw 中提供**专用的月度共享 Token 额度
 4. **`interceptAllOpenAiRequests` 拦截范围与 `@D 0` 深度注入小贴士**：
    - **方式 A（独立绿色便携套件）**默认 `interceptAllOpenAiRequests: true` 开箱即用；**方式 B（共用全局 OpenClaw 网关）**的 [`examples/openclaw.st-snippet.json`](./examples/openclaw.st-snippet.json) 已默认设为 `false`，仅精准净化 `st-*` 酒馆专属档位而不影响其他客户端。
    - *`@D 0` 与尾部伪 Prefill 贴士*：OpenClaw 的 `/v1/chat/completions` 入口会将所有 `system` / `developer` 消息统一抽离合并至顶部 `systemInstruction`，并以最后一条 `user`（或 `tool`）消息作为收尾锚点。因此对依赖沉底“近因权重”的 `@D 0` 状态栏或导演指令，建议在酒馆中将其注入角色设为 **`User`**；若尾部使用 `assistant` 伪 Prefill，请在其后紧跟一条轻量 `user` 护尾条目。
-5. **超长上下文工具调用防超时与 SSE 保活心跳（`v1.0.12+`）**：
+5. **超长上下文工具调用防超时、零泄漏 SSE 保活与原子安装加固（`v1.0.12–v1.0.13`）**：
    - OpenClaw 默认对云端模型施加 `120s` 首包/空闲超时，且 `/v1/chat/completions` 在整段 `tool_calls` 参数生成完毕前不会吐出增量 chunk。`v1.0.12+` 默认写入原生 `models.providers.google.timeoutSeconds: 1800`（30 分钟）彻底解除 120s 限制，并在插件层对空闲的 `text/event-stream` 响应每隔 `15` 秒自动发送 `: keep-alive` SSE 注释心跳（可通过 `sseKeepAliveSeconds` 调整，设为 `0` 关闭）及关闭 socket 空闲超时。
+   - `v1.0.13` 进一步加固了 SSE 保活定时器在 `res.end()`、客户端早退断连（`req.aborted` / `AbortSignal`）、Socket 销毁与动态关闭/卸载下的 100% 零泄漏回收，将信封时间戳收紧至严格英文星期（`Mon`–`Sun`）以 100% 保留 `[Day 2077-10-23 09:42]` / `[Log 2099-01-01 00:00]` 等 RP 日志头，在 Gemini/Interactions 同角色合并时无损保护 `thoughtSignature`，补全 Anthropic 多模态同角色安全合并与纯 Responses 指令防误截断，并将配置与脚本写入升级为原子替换与带超时重试的引导下载。
 
 ---
 
